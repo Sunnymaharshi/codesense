@@ -132,7 +132,7 @@ health_score (0–100), health_grade (A/B/C)
 topics (JSONB)             ← ["fastapi", "python", "docker"]
 ```
 
-**When GitHub fails:** a 404 means a file is missing. Anything else (rate limit, 5xx, timeout) is retried, waiting as long as GitHub asks. A repo that still fails is skipped and named in the job's `error_message`. It keeps its last good grade and is never scored as if its files were missing, and the rest of the job still finishes.
+**When GitHub fails:** a 404 means a file is missing (a 409 means the repo is empty). Anything else (rate limit, 5xx, timeout) is retried, waiting as long as GitHub asks. A repo that still fails is skipped and named in the job's `error_message`. It keeps its last good grade and is never scored as if its files were missing, and the rest of the job still finishes.
 
 **Health score (6 signals, 100 points):**
 
@@ -460,14 +460,14 @@ The LLM returns structured JSON rather than plain text:
 `registry.ts` maps `type` → `React.lazy(component)`:
 
 ```typescript
-const registry = {
-  skill_radar: React.lazy(() => import("../ai-components/SkillRadar")),
-  commit_heatmap: React.lazy(() => import("../ai-components/CommitHeatmap")),
-  hire_recommendation: React.lazy(
-    () => import("../ai-components/HireRecommendation"),
-  ),
-  // ...
+export const REGISTRY: Record<string, AIComponent | undefined> = {
+  skill_radar: lazy(() => import("@/components/ai-components/SkillRadar").then(m => ({ default: m.SkillRadar }))),
+  commit_heatmap: lazy(() => import("@/components/ai-components/CommitHeatmap").then(m => ({ default: m.CommitHeatmap }))),
+  // ... 8 types in all, including "text"
 };
+
+// MessageStream.tsx
+const ComponentToRender = component?.type ? REGISTRY[component.type] : undefined;
 ```
 
 The model selects which component to render based on the question. "Show me their skill breakdown" → `skill_radar`. "How active are they?" → `commit_heatmap`. The user never picks a chart type. Adding a new component type requires three steps: add the type literal to `AIMessage` in `backend/app/ai/schemas/output.py`, build the React component, and register it in `registry.ts`.
@@ -503,7 +503,7 @@ Data flows end to end. GitHub username in → profile page out. FastAPI, SQLAlch
 Background fan-out with `celery.group` — one Celery task per repo, all parallel. Redis pub/sub bridges progress events to a WebSocket. Frontend shows a live progress bar as repos index.
 
 **Phase 3 — RAG assistant + streaming components**
-Local embeddings via `fastembed` (CPU, no API key). Code files chunked by function/class boundary, vectors stored in pgvector. `/query` SSE endpoint streams `thinking_step → token → component → done`. Frontend component registry renders whichever of 7 component types the LLM returns. Rate limited at 20 req/min per IP via Redis.
+Local embeddings via `fastembed` (CPU, no API key). Code files chunked by function/class boundary, vectors stored in pgvector. `/query` SSE endpoint streams `thinking_step → token → component → done`. Frontend component registry renders whichever of 8 component types (7 charts and cards, plus plain text) the LLM returns. Rate limited at 20 req/min per IP via Redis.
 
 **Phase 4 — LangGraph analysis agent**
 4-node `StateGraph`: fetch → analyse → persona → score. All nodes are sync (`def`, not `async def`) — runs inside Celery via `graph.invoke()`. Code pattern analysis is pure Python regex, with no LLM call. Only aggregated stats go to the LLM for persona generation and skill scoring. Results stored once per developer, injected into every subsequent RAG prompt.
@@ -521,7 +521,7 @@ Structured JSON access logging (`method`, `path`, `status`, `duration_ms`) via S
 Requires Docker and free API keys from GitHub and Groq (both take under 2 minutes).
 
 ```bash
-git clone <repo-url>
+git clone https://github.com/Sunnymaharshi/codesense.git
 cd codesense
 
 make setup        # copies .env.example → .env and installs frontend deps (first time only)
@@ -547,6 +547,7 @@ make migrate            alembic upgrade head
 make makemigration      create a new migration (msg="description")
 make frontend           start Vite dev server (separate terminal)
 make restart-worker     restart Celery worker without restarting everything
+make purge              discard pending Celery tasks left from an earlier session
 make logs               tail all service logs (make logs service=worker for one)
 make shell-api          bash into the api container
 make shell-db           psql into postgres
@@ -556,6 +557,7 @@ make lock               uv lock (after changing pyproject.toml deps)
 make lint               ruff check
 make format             ruff format
 make test               pytest (uses SQLite, no Docker needed)
+make prod               run the production compose file
 ```
 
 ### Tests
@@ -575,7 +577,7 @@ make test               pytest (uses SQLite, no Docker needed)
 
 **Backend:** FastAPI · SQLAlchemy 2.x async · Alembic · Celery · Redis · PostgreSQL 16 + pgvector · Groq `llama-3.3-70b-versatile` · fastembed `BAAI/bge-small-en-v1.5` · LangGraph 0.6 · `uv`
 
-**Frontend:** React 19 · Vite 8 · TypeScript · TanStack Router / Query · Zustand + immer · Framer Motion · Radix UI · CSS Modules · Lucide · hand-built SVG charts
+**Frontend:** React 19 · Vite 8 · TypeScript · TanStack Router / Query · Zustand + immer · Framer Motion · CSS Modules · Lucide · hand-built SVG charts
 
 **Infra:** Docker Compose · GitHub Actions CI
 
