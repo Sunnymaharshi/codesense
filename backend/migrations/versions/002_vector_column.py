@@ -6,7 +6,6 @@ Must run after Phase 1 migration (001_initial).
 Run with: make migrate
 """
 from alembic import op
-import sqlalchemy as sa
 
 revision = "002"
 down_revision = "001"

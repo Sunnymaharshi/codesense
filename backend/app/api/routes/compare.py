@@ -9,7 +9,7 @@ before this works — we do NOT auto-trigger indexing here.
 """
 import logging
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from openai import AsyncOpenAI
 from sqlalchemy import select
 
@@ -24,6 +24,7 @@ from app.schemas.profile import (
     RepoResponse,
 )
 from app.services.health_score import compute_language_percentages, get_top_language
+from app.services.rate_limit import enforce_rate_limit
 
 logger = logging.getLogger(__name__)
 
@@ -127,7 +128,10 @@ async def _generate_summary(left: ProfileResponse, right: ProfileResponse) -> st
 
 
 @router.get("/compare/{user1}/{user2}", response_model=CompareResponse)
-async def compare_developers(user1: str, user2: str, db: DbSession) -> CompareResponse:
+async def compare_developers(
+    user1: str, user2: str, db: DbSession, request: Request
+) -> CompareResponse:
+    await enforce_rate_limit(request, "compare", 20, 60)  # each call costs an LLM request
     if user1.lower().strip() == user2.lower().strip():
         raise HTTPException(status_code=400, detail="Cannot compare a developer with themselves")
 

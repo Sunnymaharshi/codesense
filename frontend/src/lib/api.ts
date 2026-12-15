@@ -15,11 +15,11 @@ export interface SnapshotResponse {
 const BASE_URL = import.meta.env.VITE_API_URL ?? "";
 
 class ApiError extends Error {
-  constructor(
-    public status: number,
-    message: string,
-  ) {
+  status: number;
+
+  constructor(status: number, message: string) {
     super(message);
+    this.status = status;
     this.name = "ApiError";
   }
 }
@@ -29,11 +29,11 @@ async function request<T>(
   options?: RequestInit,
 ): Promise<T> {
   const res = await fetch(`${BASE_URL}${path}`, {
+    ...options,
     headers: {
       "Content-Type": "application/json",
       ...options?.headers,
     },
-    ...options,
   });
 
   if (!res.ok) {
@@ -101,6 +101,39 @@ export async function reindexUser(username: string): Promise<AnalyzeResponse> {
     method: "POST",
     body: JSON.stringify({ github_username: username }),
   });
+}
+
+/* ─── Admin ──────────────────────────────────────────────── */
+
+export interface AdminStats {
+  total_calls: number;
+  total_cost_usd: number;
+  avg_duration_ms: number;
+  calls_last_24h: number;
+  tokens_in_total: number;
+  tokens_out_total: number;
+}
+
+export interface AdminCall {
+  id: number;
+  endpoint: string;
+  model: string;
+  tokens_in: number;
+  tokens_out: number;
+  cost_usd: number;
+  duration_ms: number;
+  github_username: string | null;
+  created_at: string;
+}
+
+/** GET /api/admin/stats — LLM usage totals */
+export async function getAdminStats(key: string): Promise<AdminStats> {
+  return request("/api/admin/stats", { headers: { "X-Admin-Key": key } });
+}
+
+/** GET /api/admin/calls — last 50 LLM calls */
+export async function getAdminCalls(key: string): Promise<{ calls: AdminCall[] }> {
+  return request("/api/admin/calls", { headers: { "X-Admin-Key": key } });
 }
 
 export { ApiError };

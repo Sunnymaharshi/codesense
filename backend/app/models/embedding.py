@@ -1,20 +1,18 @@
-"""
-CodeChunk model — stores code file chunks with pgvector embeddings.
-Populated in Phase 3 when RAG pipeline is added.
-
-Note on the embedding column:
-    Defined as Text for now. Phase 3 migration will ALTER it to vector(1536).
-    The pgvector import is NOT done at model level to keep this file
-    importable without the extension installed.
-"""
+"""CodeChunk model: source code chunks with their pgvector embeddings."""
 
 from datetime import datetime
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
+from pgvector.sqlalchemy import Vector
 from sqlalchemy import DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, utcnow
+
+if TYPE_CHECKING:
+    from app.models.profile import Repo
+
+VECTOR_DIM = 384  # BAAI/bge-small-en-v1.5
 
 
 class CodeChunk(Base):
@@ -34,9 +32,7 @@ class CodeChunk(Base):
     content: Mapped[str] = mapped_column(Text, nullable=False)
     token_count: Mapped[int] = mapped_column(Integer, default=0)
 
-    # Embedding stored as Text for Phase 1.
-    # Phase 3 migration: ALTER COLUMN embedding TYPE vector(1536)
-    embedding: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    embedding: Mapped[Optional[list[float]]] = mapped_column(Vector(VECTOR_DIM), nullable=True)
 
     # Metadata for retrieval context
     language: Mapped[Optional[str]] = mapped_column(String(50))

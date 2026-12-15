@@ -1,7 +1,7 @@
 """
 Celery task: embed a repo's code files into pgvector.
 
-Triggered after indexing completes.
+Queued once per repo by on_indexing_complete.
 
 Flow:
   fetch code files from GitHub API
@@ -14,11 +14,14 @@ import logging
 
 from sqlalchemy import delete
 
+from app.ai.rag.chunker import CodeChunk as TextChunk
 from app.ai.rag.chunker import chunk_file
 from app.ai.rag.embedder import embedder
+from app.core.config import settings
 from app.db.sync_session import SyncSessionLocal
 from app.models.embedding import CodeChunk
 from app.models.profile import Repo
+from app.services.github import GitHubClient, rate_limit_wait
 from app.workers.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
@@ -73,32 +76,24 @@ def embed_repo(self, repo_id: str) -> dict:
         if not repo:
             logger.error(f"[embed_repo] repo {repo_id} not found")
             return {"ok": False, "reason": "not found"}
-        repo_name = repo.name
         repo_description = repo.description or ""
-        repo_full_name = repo.full_name or repo_name
-        owner, name = repo_name.split("/", 1)
+        repo_full_name = repo.full_name
+        owner, name = repo_full_name.split("/", 1)
 
     try:
-        from app.services.github import GitHubService
-
-        github = GitHubService()
+        github = GitHubClient(settings.GITHUB_TOKEN)
         files = github.get_repo_files_sync(
             owner, name, EMBEDDABLE_EXTENSIONS, SKIP_PATHS, MAX_FILES_PER_REPO
         )
     except Exception as exc:
-        logger.exception(f"[embed_repo] failed to fetch files for {repo_name}: {exc}")
-        raise self.retry(exc=exc)
-
-    if not files:
-        logger.info(f"[embed_repo] no embeddable files in {repo_name}")
-        return {"ok": True, "chunks": 0}
+        logger.exception(f"[embed_repo] failed to fetch files for {repo_full_name}: {exc}")
+        raise self.retry(exc=exc, countdown=rate_limit_wait(exc))
 
     all_chunks = []
 
     if repo_description:
-        from app.ai.rag.chunker import CodeChunk as _Chunk
         desc_text = f"{repo_full_name}: {repo_description}"
-        all_chunks.append(_Chunk(
+        all_chunks.append(TextChunk(
             file_path="description",
             chunk_index=0,
             content=desc_text,
@@ -111,27 +106,23 @@ def embed_repo(self, repo_id: str) -> dict:
         chunks = chunk_file(file_path, content, language)
         all_chunks.extend(chunks)
 
-    if not all_chunks:
-        return {"ok": True, "chunks": 0}
-
     texts = [c.content for c in all_chunks]
     vectors = embedder.embed(texts)
 
     with SyncSessionLocal() as db:
         db.execute(delete(CodeChunk).where(CodeChunk.repo_id == repo_id))
         for chunk, vector in zip(all_chunks, vectors):
-            vector_str = "[" + ",".join(str(x) for x in vector) + "]"
             db_chunk = CodeChunk(
                 repo_id=repo_id,
                 file_path=chunk.file_path,
                 chunk_index=chunk.chunk_index,
                 content=chunk.content,
                 language=chunk.language,
-                embedding=vector_str,
+                embedding=vector,
                 token_count=len(chunk.content) // 4,
             )
             db.add(db_chunk)
         db.commit()
 
-    logger.info(f"[embed_repo] {repo_name}: {len(all_chunks)} chunks embedded")
+    logger.info(f"[embed_repo] {repo_full_name}: {len(all_chunks)} chunks embedded")
     return {"ok": True, "chunks": len(all_chunks)}

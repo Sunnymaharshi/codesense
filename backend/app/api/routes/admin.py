@@ -1,19 +1,21 @@
 """
 GET /api/admin/stats — aggregate LLM call stats for the cost dashboard.
 GET /api/admin/calls — recent LLM calls (last 50).
+
+Both need the X-Admin-Key header.
 """
 
 import logging
 from datetime import UTC, datetime, timedelta
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 from sqlalchemy import func, select
 
-from app.api.deps import DbSession
+from app.api.deps import DbSession, require_admin
 from app.models.llm_call import LLMCall
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(require_admin)])
 logger = logging.getLogger(__name__)
 
 

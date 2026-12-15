@@ -1,6 +1,5 @@
 """
-Phase 2 — real Celery fan-out implementation.
-Replaces Phase 1 stubs.
+Indexes a developer: one Celery task per repo, then a callback that finishes the job.
 
 Flow:
   index_developer (entry)
@@ -15,19 +14,18 @@ from datetime import UTC, datetime
 
 from celery import chord, group
 from sqlalchemy import select, update
-from sqlalchemy.exc import IntegrityError
 
 from app.core.config import settings
 from app.db.sync_session import SyncSessionLocal
-from app.models.profile import Developer, IndexingJob, IndexStatus, Repo
-from app.services.github import GitHubClient
+from app.models.profile import Developer, IndexingJob, IndexStatus, ProfileSnapshot, Repo
+from app.services.github import GitHubClient, rate_limit_wait
 from app.services.health_score import (
     compute_health_score,
     compute_language_percentages,
     get_top_language,
 )
-from app.models.profile import ProfileSnapshot
 from app.workers.celery_app import celery_app
+from app.workers.embed_repo import embed_repo
 from app.workers.redis_client import redis_client
 
 logger = logging.getLogger(__name__)
@@ -37,7 +35,14 @@ PROGRESS_CHANNEL = "codesense:progress:{username}"
 
 def _publish(username: str, payload: dict) -> None:
     channel = PROGRESS_CHANNEL.format(username=username)
-    redis_client.publish(channel, json.dumps(payload))
+    try:
+        redis_client.publish(channel, json.dumps(payload))
+    except Exception:  # live progress is optional; indexing is not
+        logger.warning("could not publish progress", exc_info=True)
+
+
+def _parse_time(value: str | None) -> datetime | None:
+    return datetime.fromisoformat(value) if value else None
 
 
 # ─── Entry task ───────────────────────────────────────────────────────────────
@@ -66,11 +71,14 @@ def index_developer(self, developer_id: str, job_id: str) -> None:
             repos_data = github.get_repos_sync(username)
         except Exception as exc:
             logger.exception(f"[index_developer] GitHub fetch failed: {exc}")
+            if self.request.retries < self.max_retries:
+                raise self.retry(exc=exc, countdown=rate_limit_wait(exc))
             job.status = IndexStatus.error
             job.error_message = str(exc)
+            developer.index_status = IndexStatus.error
             db.commit()
-            _publish(username, {"type": "error", "message": str(exc)})
-            raise self.retry(exc=exc)
+            _publish(username, {"type": "error", "message": "Could not fetch repos from GitHub"})
+            return
 
         total = len(repos_data)
         job.repos_total = total
@@ -89,6 +97,8 @@ def index_developer(self, developer_id: str, job_id: str) -> None:
         if total == 0:
             job.status = IndexStatus.done
             job.completed_at = datetime.now(UTC)
+            developer.index_status = IndexStatus.done
+            developer.indexed_at = datetime.now(UTC)
             db.commit()
             _publish(username, {"type": "done", "repos_done": 0, "repos_total": 0})
             return
@@ -132,68 +142,45 @@ def index_single_repo(self, developer_id: str, job_id: str, username: str, repo_
             last_commit_at=repo_data.get("pushed_at"),
         )
 
-        language_percentages = compute_language_percentages(languages)
-        primary_language = get_top_language(language_percentages) or repo_data.get("language")
+        primary_language = get_top_language(languages) or repo_data.get("language")
 
         with SyncSessionLocal() as db:
-            existing = db.execute(
+            repo = db.execute(
                 select(Repo).where(Repo.github_id == repo_data["id"])
             ).scalar_one_or_none()
-
-            if existing:
-                existing.description = repo_data.get("description")
-                existing.primary_language = primary_language
-                existing.all_languages = language_percentages
-                existing.stars = repo_data.get("stargazers_count", 0)
-                existing.forks = repo_data.get("forks_count", 0)
-                existing.last_commit_at = repo_data.get("pushed_at")
-                existing.health_score = health_score
-                existing.health_grade = health_grade
-                existing.has_readme = signals["has_readme"]
-                existing.has_tests = signals["has_tests"]
-                existing.has_ci = signals["has_ci"]
-                existing.has_docker = signals["has_docker"]
-                existing.has_license = signals["has_license"]
-                existing.commit_count = commit_count
-                existing.open_issues = repo_data.get("open_issues_count", 0)
-                existing.name = repo_data["name"]
-                existing.full_name = repo_data["full_name"]
-
-                existing.github_url = repo_data.get("html_url")
-                existing.homepage_url = repo_data.get("homepage")
-
-                existing.is_fork = repo_data.get("fork", False)
-                existing.is_archived = repo_data.get("archived", False)
-
-                existing.github_created_at = repo_data.get("created_at")
-                existing.github_pushed_at = repo_data.get("pushed_at")
-
-                existing.watcher_count = repo_data.get("watchers_count", 0)
-                existing.topics = repo_data.get("topics", [])
-            else:
-                repo = Repo(
-                    developer_id=developer_id,
-                    github_id=repo_data["id"],
-                    name=repo_data["name"],
-                    full_name=repo_data["full_name"],
-                    description=repo_data.get("description"),
-                    primary_language=primary_language,
-                    all_languages=language_percentages,
-                    stars=repo_data.get("stargazers_count", 0),
-                    forks=repo_data.get("forks_count", 0),
-                    last_commit_at=repo_data.get("pushed_at"),
-                    health_score=health_score,
-                    health_grade=health_grade,
-                    has_readme=signals["has_readme"],
-                    has_tests=signals["has_tests"],
-                    has_ci=signals["has_ci"],
-                    has_docker=signals["has_docker"],
-                    has_license=signals["has_license"],
-                    commit_count=commit_count,
-                    open_issues=repo_data.get("open_issues_count", 0),
-                    closed_issues=0,
-                )
+            if repo is None:
+                repo = Repo(github_id=repo_data["id"], developer_id=developer_id)
                 db.add(repo)
+
+            # Same fields on the first index and on every re-index
+            repo.name = repo_data["name"]
+            repo.full_name = repo_data["full_name"]
+            repo.description = repo_data.get("description")
+            repo.github_url = repo_data.get("html_url")
+            repo.homepage_url = repo_data.get("homepage")
+            repo.is_fork = repo_data.get("fork", False)
+            repo.is_archived = repo_data.get("archived", False)
+            repo.topics = repo_data.get("topics", [])
+            repo.primary_language = primary_language
+            repo.all_languages = languages
+            repo.stars = repo_data.get("stargazers_count", 0)
+            repo.forks = repo_data.get("forks_count", 0)
+            repo.watcher_count = repo_data.get("watchers_count", 0)
+            repo.open_issues = repo_data.get("open_issues_count", 0)
+            repo.commit_count = commit_count
+            repo.last_commit_at = _parse_time(repo_data.get("pushed_at"))
+            repo.github_pushed_at = _parse_time(repo_data.get("pushed_at"))
+            repo.github_created_at = _parse_time(repo_data.get("created_at"))
+            repo.has_readme = signals["has_readme"]
+            repo.has_tests = signals["has_tests"]
+            repo.has_ci = signals["has_ci"]
+            repo.has_docker = signals["has_docker"]
+            repo.has_license = signals["has_license"]
+            repo.has_contributing = signals["has_contributing"]
+            repo.health_score = health_score
+            repo.health_grade = health_grade
+            db.flush()
+            repo_id = repo.id
 
             db.execute(
                 update(IndexingJob)
@@ -216,13 +203,14 @@ def index_single_repo(self, developer_id: str, job_id: str, username: str, repo_
             },
         )
 
-        return {"repo": repo_name, "health_score": health_score, "ok": True}
-    except IntegrityError:
-        logger.exception("Failed to save repo")
-        raise
+        return {"repo": repo_name, "repo_id": repo_id, "ok": True}
     except Exception as exc:
         logger.exception(f"[index_single_repo] failed for {repo_name}: {exc}")
-        raise self.retry(exc=exc)
+        if self.request.retries < self.max_retries:
+            raise self.retry(exc=exc, countdown=rate_limit_wait(exc))
+        # Return instead of raising: a failed chord member stops the callback, which would
+        # leave the whole job "running". The repo keeps its last good data, if it has any.
+        return {"repo": repo_name, "ok": False}
 
 
 # ─── Chord callback ───────────────────────────────────────────────────────────
@@ -236,11 +224,11 @@ def _create_snapshot_sync(developer_id: str, db) -> None:
     scores = [r.health_score for r in repos if r.health_score is not None]
     avg_health = round(sum(scores) / len(scores), 1) if scores else 0.0
 
-    merged_languages: dict[str, int] = {}
+    merged_languages: dict[str, int] = {}  # bytes per language
     for repo in repos:
         if repo.all_languages:
-            for lang, pct in repo.all_languages.items():
-                merged_languages[lang] = merged_languages.get(lang, 0) + pct
+            for lang, bytes_ in repo.all_languages.items():
+                merged_languages[lang] = merged_languages.get(lang, 0) + bytes_
 
     snapshot_data = {
         "total_repos": len(repos),
@@ -268,29 +256,43 @@ def _create_snapshot_sync(developer_id: str, db) -> None:
 def on_indexing_complete(
     results: list, developer_id: str, job_id: str, username: str, total: int
 ) -> None:
-    succeeded = sum(1 for r in results if r and r.get("ok"))
+    succeeded = sum(1 for r in results if r["ok"])
+    failed = [r["repo"] for r in results if not r["ok"]]
     logger.info(f"[on_indexing_complete] @{username}: {succeeded}/{total} repos indexed")
 
     with SyncSessionLocal() as db:
         job = db.get(IndexingJob, job_id)
         developer = db.get(Developer, developer_id)
 
+        status = IndexStatus.done if succeeded else IndexStatus.error
         if job:
-            job.status = IndexStatus.done
+            job.status = status
             job.completed_at = datetime.now(UTC)
             job.repos_done = succeeded
+            if failed:
+                job.error_message = f"Could not index: {', '.join(failed)}"
 
         if developer:
-            developer.index_status = IndexStatus.done
-            developer.indexed_at = datetime.now(UTC)
+            developer.index_status = status
+            if succeeded:
+                developer.indexed_at = datetime.now(UTC)
 
         db.commit()
+
+        if not succeeded:
+            _publish(username, {"type": "error", "message": "Could not index any repos"})
+            return
 
         _create_snapshot_sync(developer_id, db)
 
     # Trigger Phase 4 analysis agent asynchronously — doesn't block indexing completion
     from app.workers.analysis_agent import analyse_developer
     analyse_developer.delay(developer_id)
+
+    # Fill the index that chat searches. Runs after the profile is ready, so it never delays it.
+    for result in results:
+        if result["ok"]:
+            embed_repo.delay(result["repo_id"])
 
     _publish(
         username,

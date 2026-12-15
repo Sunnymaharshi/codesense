@@ -6,13 +6,11 @@ import styles from "./ComparisonStats.module.css";
 interface Props {
   left: ProfileStatsResponse;
   right: ProfileStatsResponse;
-  leftName: string;
-  rightName: string;
 }
 
 interface Row { label: string; leftVal: number; rightVal: number; format?: (n: number) => string; }
 
-export function ComparisonStats({ left, right, leftName, rightName }: Props) {
+export function ComparisonStats({ left, right }: Props) {
   const rows: Row[] = [
     { label: "Repositories", leftVal: left.total_repos, rightVal: right.total_repos },
     { label: "Avg health score", leftVal: left.avg_health_score, rightVal: right.avg_health_score },

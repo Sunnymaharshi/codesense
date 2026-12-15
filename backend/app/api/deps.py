@@ -3,14 +3,15 @@ Shared FastAPI dependencies.
 Inject these via Depends() in route functions.
 """
 
+import secrets
 from typing import Annotated
 
-from app.services.github import GitHubClient
-from fastapi import Depends
+from fastapi import Depends, Header, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.db.session import get_db
+from app.services.github import GitHubClient
 
 # ── Database ─────────────────────────────────────────────
 
@@ -24,3 +25,12 @@ def get_github_client() -> GitHubClient:
 
 
 GitHubDep = Annotated[GitHubClient, Depends(get_github_client)]
+
+# ── Admin ─────────────────────────────────────────────────
+
+
+def require_admin(x_admin_key: Annotated[str, Header()] = "") -> None:
+    """Allow the request only with the right X-Admin-Key. No key configured = no access."""
+    expected = settings.ADMIN_API_KEY
+    if not expected or not secrets.compare_digest(x_admin_key.encode(), expected.encode()):
+        raise HTTPException(status_code=401, detail="Admin key required")

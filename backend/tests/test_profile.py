@@ -1,71 +1,36 @@
-"""
-Tests for GET /api/profile/{username}.
-"""
-
-from unittest.mock import AsyncMock, patch
-
-import pytest
-
-from tests.test_analyze import MOCK_GH_REPOS, MOCK_GH_USER, MOCK_SIGNALS
+"""GET /api/profile/{username}, after a real indexing run."""
 
 
-async def seed_profile(client):
-    """Helper: run analyze first so profile exists."""
-    with (
-        patch("app.api.routes.analyze.GitHubClient.get_user", new_callable=AsyncMock) as mu,
-        patch("app.api.routes.analyze.GitHubClient.get_repos", new_callable=AsyncMock) as mr,
-        patch("app.api.routes.analyze.GitHubClient.get_languages", new_callable=AsyncMock) as ml,
-        patch("app.api.routes.analyze.GitHubClient.get_repo_signals", new_callable=AsyncMock) as ms,
-        patch("app.api.routes.analyze.GitHubClient.get_commit_count", new_callable=AsyncMock) as mc,
-    ):
-        mu.return_value = MOCK_GH_USER
-        mr.return_value = MOCK_GH_REPOS
-        ml.return_value = {"Python": 14000}
-        ms.return_value = MOCK_SIGNALS
-        mc.return_value = 47
-        await client.post("/api/analyze", json={"github_username": "testuser"})
-
-
-@pytest.mark.asyncio
-async def test_profile_returns_developer(client):
-    await seed_profile(client)
+async def test_returns_developer_repos_and_stats(client, indexed):
     response = await client.get("/api/profile/testuser")
     assert response.status_code == 200
     data = response.json()
-    assert data["developer"]["github_username"] == "testuser"
+
     assert data["developer"]["display_name"] == "Test User"
+    assert data["developer"]["index_status"] == "done"
+    assert [r["name"] for r in data["repos"]] == ["awesome-api"]
+    assert data["repos"][0]["health_grade"] == "A"  # 20 + 25 + 20 + 15, last push over a year ago
+    assert data["stats"]["total_repos"] == 1
+    assert data["stats"]["primary_language"] == "Python"
+    assert data["stats"]["grade_counts"] == {"A": 1, "B": 0, "C": 0}
 
 
-@pytest.mark.asyncio
-async def test_profile_returns_repos(client):
-    await seed_profile(client)
-    response = await client.get("/api/profile/testuser")
-    data = response.json()
-    assert len(data["repos"]) == 1
-    repo = data["repos"][0]
-    assert repo["name"] == "awesome-api"
-    assert repo["health_grade"] in ("A", "B", "C")
+async def test_unknown_developer_is_404(client):
+    assert (await client.get("/api/profile/nobody_xyz_123")).status_code == 404
 
 
-@pytest.mark.asyncio
-async def test_profile_returns_stats(client):
-    await seed_profile(client)
-    response = await client.get("/api/profile/testuser")
-    stats = response.json()["stats"]
-    assert stats["total_repos"] == 1
-    assert "top_language" in stats
-    assert "language_percentages" in stats
-    assert "grade_counts" in stats
+async def test_username_is_case_insensitive(client, indexed):
+    assert (await client.get("/api/profile/TESTUSER")).status_code == 200
 
 
-@pytest.mark.asyncio
-async def test_profile_404_for_unknown(client):
-    response = await client.get("/api/profile/nobody_xyz_123")
-    assert response.status_code == 404
+async def test_languages_are_weighted_by_size_not_by_repo(client, github, run_index):
+    """A tiny repo must not count as much as a large one."""
+    from tests.conftest import gh_repo
 
+    github.repos = [gh_repo(1, "big"), gh_repo(2, "tiny")]
+    github.languages = {"big": {"Python": 99_000}, "tiny": {"Shell": 1_000}}
+    job = (await client.post("/api/analyze", json={"github_username": "testuser"})).json()
+    run_index(job["developer_id"], job["job_id"])
 
-@pytest.mark.asyncio
-async def test_profile_case_insensitive(client):
-    await seed_profile(client)
-    response = await client.get("/api/profile/TESTUSER")
-    assert response.status_code == 200
+    stats = (await client.get("/api/profile/testuser")).json()["stats"]
+    assert stats["language_percentages"] == {"Python": 99.0, "Shell": 1.0}

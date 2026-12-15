@@ -2,7 +2,7 @@ import { Suspense } from "react";
 import { motion } from "framer-motion";
 import type { ChatMessage } from "@/store/chatStore";
 import { ThinkingSteps } from "@/components/chat/ThinkingSteps";
-import { REGISTRY, type RegistryKey } from "@/lib/registry";
+import { REGISTRY } from "@/lib/registry";
 import { Skeleton } from "@/components/ui/Skeleton";
 import styles from "./MessageStream.module.css";
 
@@ -31,9 +31,7 @@ export function MessageStream({ message }: MessageStreamProps) {
   }
 
   // Resolve component from registry
-  const ComponentToRender = component?.type
-    ? REGISTRY[component.type as RegistryKey] ?? null
-    : null;
+  const ComponentToRender = component?.type ? REGISTRY[component.type] : undefined;
 
   return (
     <motion.div
@@ -43,7 +41,7 @@ export function MessageStream({ message }: MessageStreamProps) {
       transition={{ duration: 0.2 }}
     >
       {/* Thinking steps */}
-      <ThinkingSteps steps={thinkingSteps} isStreaming={isStreaming} />
+      <ThinkingSteps steps={thinkingSteps} />
 
       {/* Text — only show after streaming is done and no component was produced */}
       {rawText && !component && !isStreaming && (

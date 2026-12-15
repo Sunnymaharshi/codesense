@@ -24,12 +24,11 @@ make frontend     # start Vite dev server in a second terminal
 # Utilities
 make restart-worker   # restart Celery worker without touching other services
 make fresh            # wipe all volumes and start from scratch
-make seed             # seed 3 real GitHub profiles
 make install          # uv sync locally (for IDE support outside Docker)
 make lock             # uv lock (after editing pyproject.toml)
 make lint             # ruff check
 make format           # ruff format
-make test             # pytest (uses in-memory SQLite via aiosqlite — no Postgres needed)
+make test             # pytest (SQLite; set TEST_DATABASE_URL to also run the pgvector tests)
 ```
 
 Run a single test:
@@ -62,11 +61,11 @@ backend/
     api/routes/       # analyze.py, profile.py, query.py, ws.py, compare.py, snapshot.py, agent_trace.py
     workers/          # index_repo.py (fan-out), embed_repo.py, analysis_agent.py, redis_client.py, celery_app.py
     models/           # Developer, Repo, CodeChunk, IndexingJob, ProfileSnapshot, LLMCall
-    services/         # github.py (async), github_sync.py (sync, for workers)
+    services/         # github.py (async get_user + *_sync for workers), health_score.py, rate_limit.py
     db/               # session.py (async), sync_session.py (for workers)
   migrations/versions/
     001_initial.py              # all 6 tables + pgvector extension
-    002_vector_column.py        # ALTER code_chunks.embedding → vector(384) + ivfflat index
+    002_vector_column.py        # ALTER code_chunks.embedding → vector(384) (003 drops the ivfflat index)
     003_add_dev_commit_analytics_fields.py
 frontend/src/
   pages/              # Home.tsx, Profile.tsx, Compare.tsx
@@ -80,7 +79,6 @@ frontend/src/
     registry.ts       # ComponentType → React.lazy component map
     types.ts          # TypeScript types mirroring backend schemas exactly
     api.ts            # typed fetch wrappers
-    api_compare_addition.ts  # compareProfiles(), takeSnapshot(), listSnapshots(), reindexUser()
   store/              # profileStore.ts (Zustand), chatStore.ts (Zustand)
   hooks/              # useIndexingProgress.ts, useChat.ts, useProfileMeta.ts
   styles/             # tokens.css (design tokens), global.css (reset + base only)
@@ -94,9 +92,9 @@ POST /api/analyze
   → FastAPI upserts Developer, creates IndexingJob, enqueues index_developer.delay()
   → Celery: GitHub API fetches all repos
   → celery.group — one index_single_repo task per repo, all parallel
-  → each repo: compute health score → save Repo → trigger embed_repo task
+  → each repo: compute health score → save Repo (after the last retry returns ok=False, never raises: a failed chord member blocks the callback)
   → embed_repo: fetch files → chunk → fastembed → upsert code_chunks (pgvector); also embeds repo description as a lightweight text chunk
-  → on_indexing_complete chord: auto-snapshot → Redis PUBLISH progress
+  → on_indexing_complete chord: auto-snapshot → analyse_developer → one embed_repo per repo → Redis PUBLISH done
   → WS /ws/{username} subscribes to pub/sub → streams events to frontend
 ```
 
@@ -106,7 +104,7 @@ POST /api/query
   → embed question locally (fastembed) → pgvector cosine search, top-k=8
   → build prompt: system prompt + retrieved chunks + developer context stats
   → Groq llama-3.3-70b stream via OpenAI-compatible API
-  → yield SSE: thinking_step events → token events → component_type/data events → done
+  → yield SSE: thinking_step events → token events → component event → done
 ```
 
 ### SSE event protocol
@@ -114,8 +112,7 @@ POST /api/query
 ```
 event: thinking_step   data: { "message": "Retrieving commits…", "done": false|true }
 event: token           data: { "char": "R" }
-event: component_type  data: { "type": "commit_heatmap" }
-event: component_data  data: { ...partial payload... }
+event: component       data: { "type": "commit_heatmap", "text": "…", "data": { … } }
 event: done            data: {}
 ```
 
@@ -148,7 +145,7 @@ LLMCall    → standalone cost-tracking table (columns exist, nothing writes to 
 
 **WebSocket CORS:** `CORSMiddleware` does not cover WebSocket upgrades. `app/api/routes/ws.py` manually reads `websocket.headers.get("origin")` and validates it against `settings.CORS_ORIGINS` before calling `.accept()`. `.env` must have `CORS_ORIGINS=http://localhost:5173` with no trailing slash.
 
-**Workers must use sync:** Celery tasks cannot use async SQLAlchemy or httpx. Use `app/db/sync_session.py` (`SyncSessionLocal`) and `app/services/github_sync.py` inside any worker task.
+**Workers must use sync:** Celery tasks cannot use async SQLAlchemy or httpx. Use `app/db/sync_session.py` (`SyncSessionLocal`) and the `*_sync` methods of `app/services/github.py` inside any worker task.
 
 **SQLAlchemy columns never conditional:** Do not write `if X: col = Column(...)` inside a model class body — it breaks declarative mapping. Always define columns unconditionally; use `Text` as a placeholder and ALTER in a migration.
 
@@ -156,11 +153,11 @@ LLMCall    → standalone cost-tracking table (columns exist, nothing writes to 
 
 **`ai/rag/` vs `ai/agent/`:** `ai/rag/pipeline.py` is the Phase 3 per-question RAG pipeline (async, called by `query.py`). `ai/agent/graph.py` is the Phase 4 analysis agent (sync, called by `analysis_agent.py` Celery task). The agent runs once per developer during indexing; the pipeline runs on every chat question. Do not mix them up.
 
-**Celery task registration:** Both `app.workers.index_repo` and `app.workers.analysis_agent` must be listed in `celery_app.py`'s `include` list. Missing either means the worker silently drops tasks with `KeyError: unregistered task`.
+**Celery task registration:** Every task module (`index_repo`, `embed_repo`, `analysis_agent`) must be listed in `celery_app.py`'s `include` list. Missing one means the worker silently drops tasks with `KeyError: unregistered task`.
 
 **Re-index WebSocket reconnect:** `useIndexingProgress` only opens a WebSocket when `[username, wsSession]` changes. Re-indexing the same profile (same username) increments `wsSession` in the Zustand store (`incrementWsSession()`) to force a new WS connection. `setUsername` also resets all indexing state when switching between profiles so stale `"running"` status from a previous profile never bleeds into the next.
 
-**In-progress guard on `/api/analyze`:** If `developer.index_status` is `pending` or `running`, the endpoint returns early (even with `?force=true`) rather than spawning a duplicate Celery fan-out.
+**In-progress guard on `/api/analyze`:** If `developer.index_status` is `pending` or `running`, the endpoint returns early rather than spawning a duplicate Celery fan-out. `?force=true` gets past this to recover a stuck job, but not past the per-IP limit.
 
 **Retriever MIN_SCORE is 0.15, not a higher value:** Natural-language questions embed very differently from code chunks — cosine similarity between "show me their code style" and a Python function is inherently low. 0.3 filtered out almost everything. Do not raise this threshold without testing against real code-style questions first.
 
@@ -199,6 +196,7 @@ CELERY_BROKER_URL=redis://redis:6379/0
 CELERY_RESULT_BACKEND=redis://redis:6379/1
 ENVIRONMENT=development
 CORS_ORIGINS=http://localhost:5173    # no trailing slash — WS origin check uses this
+ADMIN_API_KEY=               # opens /admin; empty = disabled
 GROQ_API_KEY=                # console.groq.com, free, no credit card
 LANGCHAIN_TRACING_V2=false
 LANGCHAIN_API_KEY=

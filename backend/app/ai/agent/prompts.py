@@ -72,40 +72,43 @@ def build_developer_context(developer: dict, repos: list[dict], stats: dict) -> 
     repo_lines = []
     for r in top_repos:
         signals = []
-        if r.get("has_tests"): signals.append("tests")
-        if r.get("has_ci"): signals.append("CI")
-        if r.get("has_docker"): signals.append("Docker")
-        if r.get("has_license"): signals.append("license")
+        if r.get("has_tests"):
+            signals.append("tests")
+        if r.get("has_ci"):
+            signals.append("CI")
+        if r.get("has_docker"):
+            signals.append("Docker")
+        if r.get("has_license"):
+            signals.append("license")
         repo_lines.append(
-            f"  - {r['name']} | {r.get('primary_language','?')} | "
-            f"grade={r.get('health_grade','?')} score={r.get('health_score',0)} | "
-            f"stars={r.get('stars',0)} commits={r.get('commit_count',0)} | "
+            f"  - {r['name']} | {r.get('primary_language', '?')} | "
+            f"grade={r.get('health_grade', '?')} score={r.get('health_score', 0)} | "
+            f"stars={r.get('stars', 0)} commits={r.get('commit_count', 0)} | "
             f"signals=[{', '.join(signals)}]"
         )
 
     lang_pct = ", ".join(
         f"{lang} {pct:.0f}%"
         for lang, pct in sorted(
-            stats.get("language_percentages", {}).items(),
-            key=lambda x: x[1], reverse=True
+            stats.get("language_percentages", {}).items(), key=lambda x: x[1], reverse=True
         )[:6]
     )
 
     return f"""
-Username: {developer.get('github_username')}
-Name: {developer.get('display_name') or 'Unknown'}
-Bio: {developer.get('bio') or 'No bio'}
+Username: {developer.get("github_username")}
+Name: {developer.get("display_name") or "Unknown"}
+Bio: {developer.get("bio") or "No bio"}
 
 Stats:
-  - Total repos: {stats.get('total_repos', 0)}
-  - Total stars: {stats.get('total_stars', 0)}
-  - Total commits: {stats.get('total_commits', 0)}
-  - Avg health score: {stats.get('avg_health_score', 0):.0f}/100
-  - Repos with tests: {stats.get('repos_with_tests', 0)}/{stats.get('total_repos', 0)}
-  - Repos with CI: {stats.get('repos_with_ci', 0)}/{stats.get('total_repos', 0)}
-  - Peak commit day: {developer.get('peak_commit_day') or 'Unknown'}
-  - Commit frequency: {developer.get('commit_frequency_per_week') or 0:.1f}/week
-  - Primary language: {stats.get('primary_language') or 'Unknown'}
+  - Total repos: {stats.get("total_repos", 0)}
+  - Total stars: {stats.get("total_stars", 0)}
+  - Total commits: {stats.get("total_commits", 0)}
+  - Avg health score: {stats.get("avg_health_score", 0):.0f}/100
+  - Repos with tests: {stats.get("repos_with_tests", 0)}/{stats.get("total_repos", 0)}
+  - Repos with CI: {stats.get("repos_with_ci", 0)}/{stats.get("total_repos", 0)}
+  - Peak commit day: {developer.get("peak_commit_day") or "Unknown"}
+  - Commit frequency: {developer.get("commit_frequency_per_week") or 0:.1f}/week
+  - Primary language: {stats.get("primary_language") or "Unknown"}
   - Language breakdown: {lang_pct}
 
 Top repositories by health score:

@@ -15,8 +15,8 @@ Enter a GitHub username. codesense indexes every public repository, computes a h
 ## Features
 
 1. **Index** — paste a GitHub username; codesense fans out across every public repo in parallel (Celery), computing a health score (tests, CI, docs, license, activity) for each one with live WebSocket progress
-2. **Profile** — a data-dense profile page: stats row, language breakdown, repo grid sorted by health grade, skill radar, contribution heatmap, and snapshot history
-3. **Agent analysis** — after indexing, a 4-node LangGraph agent fetches up to 24 source files, analyses code patterns with pure Python regex, then asks Groq to generate a developer persona and skill scores (Backend / Frontend / DevOps / Testing / AI-ML) — stored once, reused everywhere
+2. **Profile** — a data-dense profile page: stats row, language breakdown, repo grid sorted by health grade, skill radar, and snapshot history. The commit heatmap is an illustration based on average commit rate, not real daily activity
+3. **Agent analysis** — after indexing, a 4-node LangGraph agent fetches source files from the healthiest repos (24 at first, up to 45 if too few come back), measures code patterns with Python regex, then asks Groq for a developer persona and skill scores (Backend / Frontend / AI/ML / Systems Programming / Testing / DevOps) — stored once, reused everywhere
 4. **Ask anything** — a chat panel backed by RAG over the developer's actual source code. Retrieves real code chunks via pgvector cosine similarity, streams a response with token-by-token typing effect and contextual thinking steps
 5. **AI-driven UI** — the assistant returns structured JSON `{ type, text, data }`; a frontend component registry maps `type` to a React component and renders it inline — commit heatmap, skill radar, growth timeline, or plain text
 6. **Compare** — `/compare/:user1/:user2` puts two developers side-by-side with a winner highlight on each metric
@@ -37,12 +37,13 @@ Three independent pipelines sharing one Postgres database:
 │                          celery.group (one task per repo)        │
 │                          ├─ index_single_repo (×N, parallel)     │
 │                          │    → GitHub API: languages, commits,  │
-│                          │      13 signal checks, health score   │
+│                          │      file tree → health score         │
 │                          │    → Postgres: upsert Repo row        │
 │                          │    → Redis PUBLISH progress event     │
 │                          └─ on_indexing_complete (chord callback)│
 │                               → ProfileSnapshot saved            │
 │                               → analyse_developer.delay()        │
+│                               → embed_repo.delay() per repo      │
 │                                                                  │
 │  WS /ws/:username ◀── Redis pub/sub ◀── progress events          │
 └──────────────────────────────────────────────────────────────────┘
@@ -52,12 +53,12 @@ Three independent pipelines sharing one Postgres database:
 │                                                                 │
 │  analyse_developer (Celery task)                                │
 │    → LangGraph StateGraph.invoke()                              │
-│        ├─ fetch_node: fetch_code_samples() — up to 24 files     │
+│        ├─ fetch_node: fetch_code_samples() — up to 24 files    │
 │        │    (conditional re-fetch if < 5 samples on first try)  │
 │        ├─ analyse_node: analyse_patterns() + compute_growth()   │
-│        │    (pure Python regex — zero tokens sent to LLM)       │
+│        │    (pure Python regex — no LLM call)                   │
 │        ├─ persona_node: Groq call — ~150 tokens, 2-3 sentences  │
-│        └─ score_node: Groq call — JSON {backend,frontend,...}   │
+│        └─ score_node: Groq call — JSON, 6 skills, 0-100         │
 │    → Developer.ai_persona + skill_scores persisted to Postgres  │
 └─────────────────────────────────────────────────────────────────┘
 
@@ -69,8 +70,7 @@ Three independent pipelines sharing one Postgres database:
 │    → build prompt: system + chunks + ai_persona + skill_scores  │
 │    → Groq llama-3.3-70b streaming completion                    │
 │    → parse structured JSON { type, text, data }                 │
-│    → SSE events: thinking_step → token → component_type         │
-│                  → component_data → done                        │
+│    → SSE events: thinking_step → token → component → done       │
 │    → LLMCall row written (tokens_in, tokens_out, cost_usd)      │
 └─────────────────────────────────────────────────────────────────┘
 ```
@@ -88,7 +88,7 @@ These are two separate systems that run at different times and serve different p
 
 The agent enriches the context that RAG uses. RAG retrieves relevant code chunks per question; the agent's pre-computed persona and skill scores give the LLM a holistic picture of the developer beyond what any single chunk contains.
 
-Running the agent at indexing time (not per query) is a deliberate cost and latency decision. Fetching 24 files and running analysis would add 3–5 seconds to every chat response and re-compute things that never change between questions. By doing it once, queries stay under 2 seconds.
+Running the agent at indexing time (not per query) is a deliberate cost and latency decision. Fetching 24 files and running the analysis for every question would slow each reply down and re-compute things that do not change between questions.
 
 ---
 
@@ -98,23 +98,22 @@ End-to-end map of every piece of data — where it comes from, what transforms i
 
 ### 1 — GitHub API → Postgres
 
-`POST /api/analyze` triggers a Celery fan-out. Each `index_single_repo` task makes three GitHub API calls and persists results to two tables.
+`POST /api/analyze` triggers a Celery fan-out. The repo list comes from one paginated call. Each `index_single_repo` task then makes three GitHub API calls.
 
-**GitHub API calls per repo:**
+**GitHub API calls:**
 
 | Call                                         | What it returns                                                                                                     |
 | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `GET /repos/:owner/:repo`                    | name, description, stars, forks, open_issues, topics, created_at, pushed_at, is_fork, is_archived, primary_language |
+| `GET /users/:username/repos`                 | name, description, stars, forks, open_issues, topics, created_at, pushed_at, is_fork, is_archived, primary_language |
 | `GET /repos/:owner/:repo/languages`          | `{ "Python": 14200, "TypeScript": 3400 }` — byte counts per language                                                |
 | `GET /repos/:owner/:repo/commits?per_page=1` | total commit count via `Link` response header (no body needed)                                                      |
-| `GET /repos/:owner/:repo/contents`           | directory listing used to detect README, tests/, .github/workflows/, Dockerfile, LICENSE, CONTRIBUTING.md           |
+| `GET /repos/:owner/:repo/git/trees/HEAD`     | every file path in one call, used to detect README, tests, CI, Docker, license. Tests are found at any depth        |
 
 **Stored in `developers` table:**
 
 ```
 github_username, display_name, avatar_url, bio, github_url, location, company
 followers, following, public_repos, github_joined_at
-peak_commit_day, commit_frequency_per_week
 ai_persona (TEXT)          ← populated by LangGraph agent later
 skill_scores (JSONB)       ← populated by LangGraph agent later
 index_status, indexed_at
@@ -133,27 +132,28 @@ health_score (0–100), health_grade (A/B/C)
 topics (JSONB)             ← ["fastapi", "python", "docker"]
 ```
 
-**Health score computation (13 signals, weighted):**
+**When GitHub fails:** a 404 means a file is missing. Anything else (rate limit, 5xx, timeout) is retried, waiting as long as GitHub asks. A repo that still fails is skipped and named in the job's `error_message`. It keeps its last good grade and is never scored as if its files were missing, and the rest of the job still finishes.
+
+**Health score (6 signals, 100 points):**
 
 ```
-has_readme        → +10
-has_tests         → +20
+has_readme        → +20
+has_tests         → +25
 has_ci            → +20
-has_docker        → +10
+has_docker        → +15
 has_license       → +10
-has_contributing  → +5
-stars             → up to +10 (logarithmic)
-commit_count      → up to +10
-recent activity   → up to +5 (days since last push)
+last push         → +10 under 90 days, +5 under a year
+
+A: 80+   B: 50-79   C: under 50
 ```
 
 ---
 
 ### 2 — Source files → Code chunks → pgvector
 
-After each repo is indexed, `embed_repo` fetches source files and builds a searchable vector index.
+Once the profile is ready, one `embed_repo` task per repo fetches source files and builds a searchable vector index.
 
-**File selection:** Top source files by extension (`.py`, `.ts`, `.tsx`, `.js`, `.go`, `.rs`, `.java`, etc.), skipping `node_modules`, `dist`, `.git`, lockfiles, and minified files.
+**File selection:** The first 30 source files by extension (`.py`, `.ts`, `.tsx`, `.js`, `.go`, `.rs`, `.java`, etc.), skipping `node_modules`, `dist`, `vendor`, `.git` and similar folders. The repo description is embedded too.
 
 **Chunking strategy (`ai/rag/chunker.py`):**
 
@@ -161,10 +161,10 @@ After each repo is indexed, `embed_repo` fetches source files and builds a searc
 Python           → split on `def ` / `class ` / `async def ` boundaries
 JavaScript/TS    → split on `function`, `const X = (`, `class ` boundaries
 Everything else  → sliding window: 50 lines per chunk, 10-line overlap
-Hard cap         → 1,600 chars (~400 tokens) per chunk; oversized chunks split further
+Over 1,600 chars → split again every 50 lines
 ```
 
-**Embedding:** Each chunk is passed through `fastembed` (`BAAI/bge-small-en-v1.5`) locally on CPU. Output is a 384-dimensional float vector. No API call; runs inside the FastAPI container in ~30–50ms per batch.
+**Embedding:** Each chunk is passed through `fastembed` (`BAAI/bge-small-en-v1.5`) locally on CPU. Output is a 384-dimensional float vector. No API call.
 
 **Stored in `code_chunks` table (one row per chunk):**
 
@@ -174,12 +174,11 @@ file_path         → e.g. "src/auth/middleware.py"
 chunk_index       → position within the file
 content (TEXT)    → raw source code of the chunk
 token_count       → estimated tokens
-embedding         → vector(384) — stored in pgvector column with ivfflat index
+embedding         → vector(384) — stored in a pgvector column
 language          → "Python", "TypeScript", etc.
-chunk_type        → "function", "class", "sliding_window"
 ```
 
-The `ivfflat` index (migration 002) enables sub-millisecond cosine similarity search across millions of chunks.
+Search is exact, not approximate: each query only compares one developer's chunks, so there is no vector index to tune.
 
 ---
 
@@ -192,20 +191,20 @@ After indexing completes, `analyse_developer` runs as a Celery task. It is a 4-n
 ```python
 {
   "developer_id": int,
-  "repos": [{ name, health_score, stars, primary_language, topics }],   # top 8 by health + stars
-  "code_samples": [{ repo_name, file_path, content }]                   # up to 24 files, 3,000 chars each
+  "repos": [{ name, health_score, stars, primary_language, ... }],
+  "code_samples": [{ repo_name, file_path, content }]                   # 3,000 chars each
 }
 ```
 
-**fetch_node** — picks the 8 highest-scoring repos and fetches 3 source files each from GitHub (raw content). If fewer than 5 samples are retrieved on the first pass, a conditional edge triggers a re-fetch with broader file criteria.
+**fetch_node** — picks the 8 highest-scoring repos and fetches 3 source files each from GitHub (raw content). If fewer than 5 samples are retrieved on the first pass, a conditional edge triggers one re-fetch across 15 repos.
 
 **analyse_node** — pure Python regex, zero LLM calls:
 
 ```
-type_hint_rate      = parameters_with_type_annotations / total_parameters
-error_handling_rate = try_except_blocks / total_functions
-docstring_rate      = triple_quote_docstrings / total_functions
-test_pattern_rate   = (test_ functions + assert statements) / lines_of_code
+type_hint_rate      = % of sampled files with type annotations
+error_handling_rate = % of sampled files with error handling
+docstring_rate      = % of sampled files with docstrings or JSDoc
+test_pattern_rate   = % of sampled files with test code
 growth_milestones   = repo push dates grouped by year → tech stack per year
 ```
 
@@ -232,7 +231,7 @@ ai_persona   = "Backend-focused engineer who prioritises type safety..."
 skill_scores = { backend: 75, frontend: 60, devops: 80, testing: 55, ai_ml: 40 }
 ```
 
-Raw source code never leaves the server. Only the computed scalar stats (~400–600 tokens total per developer) are sent to Groq.
+The agent sends Groq only these stats, not source code. Chat is different: it sends the retrieved code chunks to Groq (see below).
 
 ---
 
@@ -243,16 +242,17 @@ Every chat question goes through a fixed pipeline: embed → retrieve → build 
 **Step 1 — embed the question**
 
 ```
-question string → fastembed (local CPU) → 384-dim vector   (~30–50ms, no API call)
+question string → fastembed (local CPU) → 384-dim vector   (no API call)
 ```
 
 **Step 2 — pgvector retrieval**
 
 ```sql
-SELECT content, file_path, repo_id
-FROM code_chunks
-ORDER BY embedding <=> $question_vector
-WHERE 1 - (embedding <=> $question_vector) > 0.3   -- cosine similarity floor
+SELECT cc.content, cc.file_path, r.name
+FROM code_chunks cc JOIN repos r ON r.id = cc.repo_id
+WHERE r.developer_id = $developer_id
+  AND 1 - (cc.embedding <=> $question_vector) > 0.15   -- cosine similarity floor
+ORDER BY cc.embedding <=> $question_vector
 LIMIT 8
 ```
 
@@ -300,8 +300,7 @@ event: thinking_step   data: { "message": "Analyzing patterns…", "done": true 
 event: token           data: { "char": "T" }
 event: token           data: { "char": "h" }
 ...  (full response accumulated)
-event: component_type  data: { "type": "skill_radar" }
-event: component_data  data: { "axes": [...], "summary": "..." }
+event: component       data: { "type": "skill_radar", "text": "...", "data": { "axes": [...] } }
 event: done            data: {}
 ```
 
@@ -311,8 +310,7 @@ event: done            data: {}
 fetch() + ReadableStream parses SSE events
   → thinking_step: ThinkingSteps component updates
   → token: rawText accumulates (not shown — it's JSON)
-  → component_type: registry.ts looks up React.lazy(component)
-  → component_data: component receives data prop and renders
+  → component: registry.ts looks up React.lazy(component), which renders with the data
   → done: isStreaming = false, final state locked
 ```
 
@@ -321,11 +319,11 @@ fetch() + ReadableStream parses SSE events
 A `LLMCall` row is written after every Groq response:
 
 ```
-model, prompt_tokens, completion_tokens, total_tokens
-cost_usd, duration_ms, endpoint ("/api/query"), created_at
+model, tokens_in, tokens_out
+cost_usd, duration_ms, endpoint ("/query"), created_at
 ```
 
-Aggregated stats are exposed at `GET /api/admin/stats`.
+Totals are at `GET /api/admin/stats`, which needs the admin key.
 
 ---
 
@@ -351,7 +349,7 @@ llm_calls  (standalone — no FK)
 
 ```
 1.  POST /api/analyze
-    FastAPI upserts Developer row, creates IndexingJob, returns {job_id} immediately (~50ms).
+    FastAPI upserts Developer row, creates IndexingJob, returns {job_id} without waiting.
     Frontend opens WebSocket to /ws/{username}.
 
 2.  Celery enqueues index_developer(developer_id, job_id).
@@ -365,8 +363,8 @@ llm_calls  (standalone — no FK)
 4.  Each index_single_repo (concurrent, one per repo):
     → GitHub API: GET /repos/:owner/:repo/languages
     → GitHub API: GET /repos/:owner/:repo/commits?per_page=1 (commit count via Link header)
-    → GitHub API: GET /repos/:owner/:repo/contents (check README, tests, CI, Docker, license)
-    → compute_health_score() → A/B/C/D/F grade (13 signals, weighted)
+    → GitHub API: GET /repos/:owner/:repo/git/trees/HEAD (check README, tests, CI, Docker, license)
+    → compute_health_score() → A/B/C grade (6 signals, weighted)
     → upsert Repo row in Postgres
     → redis.publish("codesense:progress:{username}", {repos_done, repos_total})
 
@@ -376,21 +374,19 @@ llm_calls  (standalone — no FK)
     → marks IndexingJob done, updates developer.indexed_at
     → saves ProfileSnapshot (stats frozen in time)
     → enqueues analyse_developer.delay(developer_id)
+    → enqueues embed_repo.delay(repo_id) for each indexed repo, which fills the chat index
     → redis.publish({type: "done"})
 
 7.  analyse_developer (Celery — LangGraph agent):
     → LangGraph StateGraph.stream(stream_mode="updates")
 
     ├─ fetch_node:
-    │    picks top repos by health score + star count (max 8 repos)
+    │    picks top repos by health score (max 8 repos)
     │    fetches 3 source files per repo from GitHub (max 3,000 chars each)
-    │    conditional edge: if < 5 samples on first attempt → re-fetch with broader criteria
+    │    conditional edge: if < 5 samples on first attempt → re-fetch across 15 repos
 
     ├─ analyse_node (pure Python, zero LLM calls):
-    │    type_hint_rate     — regex: parameters with `: type` annotations
-    │    error_handling_rate — try/except block count
-    │    docstring_rate     — triple-quote docstrings
-    │    test_pattern_rate  — test_ functions and assert statements
+    │    % of files with type hints, error handling, docstrings, tests
     │    compute_growth()   — milestones by year from repo push dates
 
     ├─ persona_node:
@@ -398,7 +394,7 @@ llm_calls  (standalone — no FK)
     │    returns 2-3 sentence developer persona
 
     └─ score_node:
-         sends stats to Groq → {backend:75, frontend:60, devops:80, testing:55, ai_ml:40}
+         sends stats to Groq → 6 skill scores, then adjusts them using the languages found
          heuristic fallback if Groq call fails
 
     → saves developer.ai_persona + developer.skill_scores to Postgres
@@ -413,19 +409,16 @@ llm_calls  (standalone — no FK)
 
 ```
 1.  POST /api/query {username, question}
-    Rate limit: Redis INCR with 60s TTL — > 20 req/min → 429.
+    Rate limit: 20 requests per minute per IP, counted in Redis → 429.
 
 2.  Load Developer from Postgres (including ai_persona, skill_scores).
 
 3.  Embed the question locally:
     fastembed BAAI/bge-small-en-v1.5 → 384-dim vector
-    CPU-only inside the FastAPI container — no API call, ~30–50ms.
+    CPU-only inside the FastAPI container — no API call.
 
 4.  pgvector cosine search:
-    SELECT * FROM code_chunks
-    ORDER BY embedding <=> $question_vector
-    WHERE 1 - (embedding <=> $question_vector) > 0.3
-    LIMIT 8
+    the 8 closest chunks from this developer's repos, similarity above 0.15
 
 5.  Build prompt:
     SYSTEM_PROMPT
@@ -441,18 +434,16 @@ llm_calls  (standalone — no FK)
     → event:thinking_step  data:{message:"Analyzing patterns…", done:true}
     → event:token          data:{char:"T"}  (character by character)
     → final chunk: parse JSON {type, text, data}
-    → event:component_type data:{type:"skill_radar"}
-    → event:component_data data:{backend:75, frontend:60, ...}
+    → event:component      data:{type:"skill_radar", text:"...", data:{axes:[...]}}
     → event:done           data:{}
     → write LLMCall row (tokens_in, tokens_out, cost_usd, duration_ms)
 
 8.  Frontend reads via fetch() + ReadableStream (not EventSource — EventSource can't POST).
     ThinkingSteps render during processing.
-    On component_type: registry.ts maps type → React.lazy(component).
-    On component_data: component renders with live data.
+    On component: registry.ts maps type → React.lazy(component), rendered with the data.
 ```
 
-RAG grounds every response in actual code from the developer's repos. The system prompt instructs the LLM to base its answer only on retrieved chunks and developer stats. All measurements (type hint rate, error handling rate, etc.) come from pure Python regex — the LLM only handles natural language generation from verified data, never the analysis itself. Thinking steps are surfaced in the UI to make the retrieval process transparent.
+The system prompt tells the LLM to answer from the retrieved chunks and developer stats. The code pattern rates come from Python regex; the persona and skill scores come from the LLM, so treat them as estimates. Thinking steps are surfaced in the UI to make the retrieval process transparent.
 
 ### AI-driven UI
 
@@ -462,7 +453,7 @@ The LLM returns structured JSON rather than plain text:
 {
   "type": "skill_radar",
   "text": "Here are their skill scores...",
-  "data": { "backend": 75, "frontend": 60 }
+  "data": { "axes": [{ "label": "Backend", "score": 75 }] }
 }
 ```
 
@@ -485,19 +476,19 @@ The model selects which component to render based on the question. "Show me thei
 
 ## Design decisions
 
-- **fastembed over OpenAI embeddings** — runs locally on CPU, zero cost, zero API key. `BAAI/bge-small-en-v1.5` produces 384-dim vectors, downloads once (~130MB), and is sufficient at this data scale. Embedding at query time costs ~30–50ms with no network round-trip.
+- **fastembed over OpenAI embeddings** — runs locally on CPU, zero cost, zero API key. `BAAI/bge-small-en-v1.5` produces 384-dim vectors, downloads once (~130MB), and is sufficient at this data scale.
 
-- **Groq over Anthropic/OpenAI for generation** — free tier (14,400 req/day) is usable for a public demo; OpenAI-compatible API means swapping providers is a one-line change. The agent sends ~400–600 tokens per developer (aggregated stats only — raw code never leaves the server). Each RAG query sends ~3,000–6,000 tokens, costing under $0.005 at paid rates.
+- **Groq over Anthropic/OpenAI for generation** — free tier (14,400 req/day) is usable for a public demo; OpenAI-compatible API means swapping providers is a one-line change. The agent sends aggregated stats only. Chat sends the retrieved code chunks, which come from public repos.
 
 - **pgvector over Pinecone** — keeps everything in Postgres; same Alembic migrations, same connection pool, no additional service to operate.
 
-- **Agent at indexing time, not per query** — code pattern analysis and skill scoring run once in a background Celery task. The RAG pipeline reuses pre-computed results from the DB. This keeps query latency under 2 seconds and eliminates redundant computation.
+- **Agent at indexing time, not per query** — code pattern analysis and skill scoring run once in a background Celery task. The RAG pipeline reuses pre-computed results from the DB. This keeps chat fast and avoids repeating the same work.
 
 - **Celery fan-out + Redis pub/sub + WebSocket** — indexing 50+ repos in parallel with live per-repo progress, rather than polling a status endpoint. `CORSMiddleware` in FastAPI does not cover WebSocket upgrades — `/ws/{username}` manually validates the `Origin` header before calling `websocket.accept()`.
 
 - **CSS Modules over Tailwind** — full design control, zero runtime cost, one scoped stylesheet per component. SVG charts are built by hand with d3 for math; no Recharts or Chart.js.
 
-- **uv over pip** — 10–100× faster installs, lockfile via `uv.lock`. Docker builds go from minutes to seconds.
+- **uv over pip** — 10–100× faster installs, lockfile via `uv.lock`.
 
 Full decision log: [`CLAUDE.md`](./CLAUDE.md).
 
@@ -506,19 +497,19 @@ Full decision log: [`CLAUDE.md`](./CLAUDE.md).
 ## What's been built
 
 **Phase 1 — Foundation**
-Data flows end to end. GitHub username in → profile page out. FastAPI, SQLAlchemy async, Alembic, pgvector schema, React + Vite SPA, health score algorithm (13 signals → A/B/C grade), language breakdown, repo grid.
+Data flows end to end. GitHub username in → profile page out. FastAPI, SQLAlchemy async, Alembic, pgvector schema, React + Vite SPA, health score algorithm (6 signals → A/B/C grade), language breakdown, repo grid.
 
 **Phase 2 — Real-time indexing**
 Background fan-out with `celery.group` — one Celery task per repo, all parallel. Redis pub/sub bridges progress events to a WebSocket. Frontend shows a live progress bar as repos index.
 
 **Phase 3 — RAG assistant + streaming components**
-Local embeddings via `fastembed` (CPU, no API key). Code files chunked by function/class boundary, vectors stored in pgvector. `/query` SSE endpoint streams `thinking_step → token → component_type → component_data → done`. Frontend component registry renders whichever of 7 component types the LLM returns. Rate limited at 20 req/min per IP via Redis.
+Local embeddings via `fastembed` (CPU, no API key). Code files chunked by function/class boundary, vectors stored in pgvector. `/query` SSE endpoint streams `thinking_step → token → component → done`. Frontend component registry renders whichever of 7 component types the LLM returns. Rate limited at 20 req/min per IP via Redis.
 
 **Phase 4 — LangGraph analysis agent**
-4-node `StateGraph`: fetch → analyse → persona → score. All nodes are sync (`def`, not `async def`) — runs inside Celery via `graph.invoke()`. Code pattern analysis is pure Python regex — zero tokens sent to Groq for the analysis phase. Only aggregated stats (~400–600 tokens total) go to the LLM for persona generation and skill scoring. Results stored once per developer, injected into every subsequent RAG prompt.
+4-node `StateGraph`: fetch → analyse → persona → score. All nodes are sync (`def`, not `async def`) — runs inside Celery via `graph.invoke()`. Code pattern analysis is pure Python regex, with no LLM call. Only aggregated stats go to the LLM for persona generation and skill scoring. Results stored once per developer, injected into every subsequent RAG prompt.
 
 **Phase 5 — Observability + performance**
-Structured JSON access logging (`method`, `path`, `status`, `duration_ms`) via Starlette middleware. `LLMCall` table records every Groq call (model, tokens_in, tokens_out, cost_usd, duration_ms). `/admin` dashboard with total cost, 24h stats, p95 latency, last 50 calls. Sentry init (production only). `React.lazy()` for all AI components. Preconnect hints for image hosts. OG meta tags per profile.
+Structured JSON access logging (`method`, `path`, `status`, `duration_ms`) via Starlette middleware. `LLMCall` table records every Groq call (model, tokens_in, tokens_out, cost_usd, duration_ms). `/admin` dashboard with total cost, 24h stats, average latency, last 50 calls. Sentry init (production only). `React.lazy()` for all AI components. Preconnect hints for image hosts. OG meta tags per profile.
 
 **Phase 6 — Compare + snapshots**
 `/compare/:user1/:user2` — side-by-side stats with winner highlight on each metric. Auto-snapshot after every index run; staleness check on `/analyze` skips re-indexing if `indexed_at` < 1 hour old (`?force=true` to bypass). Snapshot history renders in the profile sidebar.
@@ -559,14 +550,24 @@ make restart-worker     restart Celery worker without restarting everything
 make logs               tail all service logs (make logs service=worker for one)
 make shell-api          bash into the api container
 make shell-db           psql into postgres
-make seed               seed 3 real GitHub profiles
 make build              rebuild Docker images from scratch
 make install            uv sync locally (for IDE type hints outside Docker)
 make lock               uv lock (after changing pyproject.toml deps)
 make lint               ruff check
 make format             ruff format
-make test               pytest (uses in-memory SQLite, no Docker needed)
+make test               pytest (uses SQLite, no Docker needed)
 ```
+
+### Tests
+
+`make test` runs without Docker. GitHub, Redis and the task queue are faked, so it needs no keys. Two tests cover embedding and vector search on real Postgres; they run in CI (started by hand from the Actions tab), or locally with `TEST_DATABASE_URL` pointing at an empty pgvector database (it gets wiped).
+
+### Limits and admin access
+
+- `/api/analyze` starts at most 10 index runs per hour per IP, including `?force=true`. Cached answers do not count.
+- `/api/query` and `/api/compare` allow 20 requests per minute per IP.
+- `/api/admin/*` needs an `X-Admin-Key` header matching `ADMIN_API_KEY`. Without that setting it stays closed. The `/admin` page asks for the key.
+- Behind a proxy, start uvicorn with `--proxy-headers` and `--forwarded-allow-ips` set to the proxy, or every visitor shares one limit.
 
 ---
 
@@ -574,7 +575,7 @@ make test               pytest (uses in-memory SQLite, no Docker needed)
 
 **Backend:** FastAPI · SQLAlchemy 2.x async · Alembic · Celery · Redis · PostgreSQL 16 + pgvector · Groq `llama-3.3-70b-versatile` · fastembed `BAAI/bge-small-en-v1.5` · LangGraph 0.6 · `uv`
 
-**Frontend:** React 18 · Vite 5 · TypeScript · TanStack Router / Query · Zustand + immer · Framer Motion · Radix UI · CSS Modules · Lucide · hand-built SVG charts
+**Frontend:** React 19 · Vite 8 · TypeScript · TanStack Router / Query · Zustand + immer · Framer Motion · Radix UI · CSS Modules · Lucide · hand-built SVG charts
 
 **Infra:** Docker Compose · GitHub Actions CI
 
@@ -590,8 +591,8 @@ POST /api/query                           RAG question → SSE stream
 GET  /api/compare/:user1/:user2           side-by-side profiles
 POST /api/snapshot/:username              save a snapshot manually
 GET  /api/snapshots/:username             list saved snapshots
-GET  /api/admin/stats                     aggregate LLMCall stats + cost
-GET  /api/admin/calls                     last 50 LLMCall rows
+GET  /api/admin/stats                     aggregate LLMCall stats + cost (admin key)
+GET  /api/admin/calls                     last 50 LLMCall rows (admin key)
 WS   /ws/:username                        indexing progress stream
 ```
 
@@ -599,4 +600,4 @@ WS   /ws/:username                        indexing progress stream
 
 ## License
 
-MIT
+[MIT](./LICENSE)

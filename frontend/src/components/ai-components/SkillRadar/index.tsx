@@ -35,7 +35,7 @@ function AxisLabel({ label, x, y }: { label: string; x: number; y: number }) {
 }
 
 export function SkillRadar({ data }: Props) {
-  const { axes = [], summary } = data;
+  const { axes = [] } = data;
   if (axes.length < 3) return null;
 
   const n = axes.length;

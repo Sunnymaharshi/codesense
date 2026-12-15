@@ -8,7 +8,7 @@ IndexingJob — tracks background indexing progress
 
 import enum
 from datetime import datetime
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from sqlalchemy import (
     JSON,
@@ -24,6 +24,9 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, utcnow
+
+if TYPE_CHECKING:
+    from app.models.embedding import CodeChunk
 
 # ─────────────────────────────────────────
 # Enums
@@ -134,7 +137,7 @@ class Repo(Base):
     primary_language: Mapped[Optional[str]] = mapped_column(String(100))
     all_languages: Mapped[Optional[dict]] = mapped_column(
         JSON
-    )  # { "Python": 14200, "TypeScript": 3400 }
+    )  # bytes of code: { "Python": 14200, "TypeScript": 3400 }
     language_history: Mapped[Optional[dict]] = mapped_column(
         JSON
     )  # { "2023": "Python", "2024": "TypeScript" }

@@ -16,7 +16,7 @@ from typing import AsyncGenerator
 
 from openai import AsyncOpenAI
 
-from ..rag.retriever import RetrievedChunk, format_context, retrieve
+from ..rag.retriever import format_context, retrieve
 from ..schemas.output import AIMessage
 from .prompts import SYSTEM_PROMPT, build_developer_context
 

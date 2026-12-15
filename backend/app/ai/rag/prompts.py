@@ -75,22 +75,25 @@ def build_developer_context(developer: dict, repos: list[dict], stats: dict) -> 
     repo_lines = []
     for r in top_repos:
         signals = []
-        if r.get("has_tests"): signals.append("tests")
-        if r.get("has_ci"): signals.append("CI")
-        if r.get("has_docker"): signals.append("Docker")
-        if r.get("has_license"): signals.append("license")
+        if r.get("has_tests"):
+            signals.append("tests")
+        if r.get("has_ci"):
+            signals.append("CI")
+        if r.get("has_docker"):
+            signals.append("Docker")
+        if r.get("has_license"):
+            signals.append("license")
         repo_lines.append(
-            f"  - {r['name']} | {r.get('primary_language','?')} | "
-            f"grade={r.get('health_grade','?')} score={r.get('health_score',0)} | "
-            f"stars={r.get('stars',0)} commits={r.get('commit_count',0)} | "
+            f"  - {r['name']} | {r.get('primary_language', '?')} | "
+            f"grade={r.get('health_grade', '?')} score={r.get('health_score', 0)} | "
+            f"stars={r.get('stars', 0)} commits={r.get('commit_count', 0)} | "
             f"signals=[{', '.join(signals)}]"
         )
 
     lang_pct = ", ".join(
         f"{lang} {pct:.0f}%"
         for lang, pct in sorted(
-            stats.get("language_percentages", {}).items(),
-            key=lambda x: x[1], reverse=True
+            stats.get("language_percentages", {}).items(), key=lambda x: x[1], reverse=True
         )[:6]
     )
 
@@ -100,16 +103,14 @@ def build_developer_context(developer: dict, repos: list[dict], stats: dict) -> 
         ai_lines += f"\nAI Persona (pre-computed): {developer['ai_persona']}"
     if developer.get("skill_scores"):
         scores_str = ", ".join(
-            f"{k}={v}"
-            for k, v in developer["skill_scores"].items()
-            if not k.startswith("_")
+            f"{k}={v}" for k, v in developer["skill_scores"].items() if not k.startswith("_")
         )
         ai_lines += f"\nAI Skill Scores (pre-computed): {scores_str}"
 
-    total_commits = stats.get('total_commits', 0)
+    total_commits = stats.get("total_commits", 0)
 
     # Estimate commit frequency from total commits when Phase 4 agent hasn't run yet
-    raw_freq = developer.get('commit_frequency_per_week')
+    raw_freq = developer.get("commit_frequency_per_week")
     if raw_freq:
         commit_freq = raw_freq
     elif total_commits:
@@ -117,23 +118,23 @@ def build_developer_context(developer: dict, repos: list[dict], stats: dict) -> 
     else:
         commit_freq = 0.0
 
-    peak_day = developer.get('peak_commit_day') or None
+    peak_day = developer.get("peak_commit_day") or None
 
     return f"""
-Username: {developer.get('github_username')}
-Name: {developer.get('display_name') or 'Unknown'}
-Bio: {developer.get('bio') or 'No bio'}{ai_lines}
+Username: {developer.get("github_username")}
+Name: {developer.get("display_name") or "Unknown"}
+Bio: {developer.get("bio") or "No bio"}{ai_lines}
 
 Stats:
-  - Total repos: {stats.get('total_repos', 0)}
-  - Total stars: {stats.get('total_stars', 0)}
+  - Total repos: {stats.get("total_repos", 0)}
+  - Total stars: {stats.get("total_stars", 0)}
   - Total commits: {total_commits}
-  - Avg health score: {stats.get('avg_health_score', 0):.0f}/100
-  - Repos with tests: {stats.get('repos_with_tests', 0)}/{stats.get('total_repos', 0)}
-  - Repos with CI: {stats.get('repos_with_ci', 0)}/{stats.get('total_repos', 0)}
-  - Peak commit day: {peak_day or 'Unknown'}
+  - Avg health score: {stats.get("avg_health_score", 0):.0f}/100
+  - Repos with tests: {stats.get("repos_with_tests", 0)}/{stats.get("total_repos", 0)}
+  - Repos with CI: {stats.get("repos_with_ci", 0)}/{stats.get("total_repos", 0)}
+  - Peak commit day: {peak_day or "Unknown"}
   - Commit frequency: {commit_freq:.1f}/week
-  - Primary language: {stats.get('primary_language') or 'Unknown'}
+  - Primary language: {stats.get("primary_language") or "Unknown"}
   - Language breakdown: {lang_pct}
 
 Top repositories by health score:

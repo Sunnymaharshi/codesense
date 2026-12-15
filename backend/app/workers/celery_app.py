@@ -8,14 +8,19 @@ The worker is started via:
     celery -A app.workers.celery_app worker --loglevel=info
 """
 
-from app.core.config import settings
 from celery import Celery
+
+from app.core.config import settings
 
 celery_app = Celery(
     "codesense",
     broker=settings.CELERY_BROKER_URL,
     backend=settings.CELERY_RESULT_BACKEND,
-    include=["app.workers.index_repo", "app.workers.analysis_agent"],  # register task modules
+    include=[  # every module with tasks must be listed, or the worker rejects them
+        "app.workers.index_repo",
+        "app.workers.embed_repo",
+        "app.workers.analysis_agent",
+    ],
 )
 
 celery_app.conf.update(

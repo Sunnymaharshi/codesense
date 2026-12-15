@@ -12,12 +12,13 @@ button in SnapshotInfo on the frontend).
 import logging
 from datetime import UTC, datetime, timedelta
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from sqlalchemy import select
 
 from app.api.deps import DbSession, GitHubDep
 from app.models.profile import Developer, IndexingJob, IndexStatus
 from app.schemas.profile import AnalyzeRequest, AnalyzeResponse
+from app.services.rate_limit import enforce_rate_limit
 from app.workers.index_repo import index_developer
 
 router = APIRouter()
@@ -25,12 +26,17 @@ logger = logging.getLogger(__name__)
 
 STALENESS_WINDOW = timedelta(hours=1)
 
+# One index costs hundreds of GitHub calls plus LLM calls, so new runs are limited per IP
+INDEX_LIMIT = 10
+INDEX_WINDOW = 3600  # seconds
+
 
 @router.post("/analyze", response_model=AnalyzeResponse)
 async def analyze_user(
     body: AnalyzeRequest,
     db: DbSession,
     github: GitHubDep,
+    request: Request,
     force: bool = False,
 ) -> AnalyzeResponse:
     username = body.github_username.strip().lower()
@@ -69,25 +75,31 @@ async def analyze_user(
             message=f"@{username} was indexed recently. Showing cached profile.",
         )
 
+    # Everything below starts real work. Cached and in-progress answers above are free,
+    # and force=true does not get past this limit.
+    await enforce_rate_limit(request, "analyze", INDEX_LIMIT, INDEX_WINDOW)
+
     # Validate user exists on GitHub
     gh_user = await github.get_user(username)
     if not gh_user:
         raise HTTPException(status_code=404, detail=f"GitHub user '{username}' not found")
 
-    if developer:
-        developer.display_name = gh_user.get("name")
-        developer.avatar_url = gh_user.get("avatar_url")
-        developer.bio = gh_user.get("bio")
-        developer.index_status = IndexStatus.pending
-    else:
-        developer = Developer(
-            github_username=username,
-            display_name=gh_user.get("name"),
-            avatar_url=gh_user.get("avatar_url"),
-            bio=gh_user.get("bio"),
-            index_status=IndexStatus.pending,
-        )
+    if not developer:
+        developer = Developer(github_username=username)
         db.add(developer)
+
+    joined = gh_user.get("created_at")
+    developer.display_name = gh_user.get("name")
+    developer.avatar_url = gh_user.get("avatar_url")
+    developer.bio = gh_user.get("bio")
+    developer.github_url = gh_user.get("html_url")
+    developer.location = gh_user.get("location")
+    developer.company = gh_user.get("company")
+    developer.followers = gh_user.get("followers")
+    developer.following = gh_user.get("following")
+    developer.public_repos = gh_user.get("public_repos")
+    developer.github_joined_at = datetime.fromisoformat(joined) if joined else None
+    developer.index_status = IndexStatus.pending
 
     await db.flush()
 

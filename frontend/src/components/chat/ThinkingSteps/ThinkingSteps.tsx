@@ -5,10 +5,9 @@ import styles from "./ThinkingSteps.module.css";
 
 interface ThinkingStepsProps {
   steps: ThinkingStep[];
-  isStreaming: boolean;
 }
 
-export function ThinkingSteps({ steps, isStreaming }: ThinkingStepsProps) {
+export function ThinkingSteps({ steps }: ThinkingStepsProps) {
   if (steps.length === 0) return null;
 
   return (

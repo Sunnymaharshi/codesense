@@ -108,7 +108,7 @@ def score_node(state: dict) -> dict:
     sample_langs = analysis.get("languages", [])
     repo_langs = [r.get("primary_language") for r in repos if r.get("primary_language")]
     seen = set(sample_langs)
-    languages = sample_langs + [l for l in repo_langs if l not in seen]
+    languages = sample_langs + [lang for lang in repo_langs if lang not in seen]
 
     prompt = (
         f"Score this developer on ALL of the following 6 skill dimensions (0-100 each):\n"

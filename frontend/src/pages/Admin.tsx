@@ -1,53 +1,52 @@
+import { useState, type FormEvent } from "react";
 import { Link } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, DollarSign, Zap, Clock, Activity } from "lucide-react";
+import { ApiError, getAdminCalls, getAdminStats } from "@/lib/api";
 import styles from "./Admin.module.css";
 
-interface AdminStats {
-  total_calls: number;
-  total_cost_usd: number;
-  avg_duration_ms: number;
-  calls_last_24h: number;
-  tokens_in_total: number;
-  tokens_out_total: number;
-}
-
-interface CallRow {
-  id: number;
-  endpoint: string;
-  model: string;
-  tokens_in: number;
-  tokens_out: number;
-  cost_usd: number;
-  duration_ms: number;
-  github_username: string | null;
-  created_at: string;
-}
-
-async function fetchStats(): Promise<AdminStats> {
-  const res = await fetch("/api/admin/stats");
-  if (!res.ok) throw new Error("Failed to fetch stats");
-  return res.json();
-}
-
-async function fetchCalls(): Promise<{ calls: CallRow[] }> {
-  const res = await fetch("/api/admin/calls");
-  if (!res.ok) throw new Error("Failed to fetch calls");
-  return res.json();
-}
+const KEY_STORAGE = "codesense-admin-key";
 
 export function Admin() {
-  const { data: stats, refetch: refetchStats } = useQuery({
-    queryKey: ["admin-stats"],
-    queryFn: fetchStats,
+  // Kept for this browser tab only
+  const [key, setKey] = useState(() => sessionStorage.getItem(KEY_STORAGE) ?? "");
+
+  const { data: stats, error } = useQuery({
+    queryKey: ["admin-stats", key],
+    queryFn: () => getAdminStats(key),
+    enabled: key !== "",
+    retry: false,
+    refetchInterval: (query) => (query.state.error ? false : 30_000),
+  });
+
+  const { data: callsData } = useQuery({
+    queryKey: ["admin-calls", key],
+    queryFn: () => getAdminCalls(key),
+    enabled: !!stats,
     refetchInterval: 30_000,
   });
 
-  const { data: callsData, refetch: refetchCalls } = useQuery({
-    queryKey: ["admin-calls"],
-    queryFn: fetchCalls,
-    refetchInterval: 30_000,
-  });
+  const rejected = error instanceof ApiError && error.status === 401;
+
+  function submitKey(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const value = String(new FormData(event.currentTarget).get("key")).trim();
+    sessionStorage.setItem(KEY_STORAGE, value);
+    setKey(value);
+  }
+
+  if (!key || rejected) {
+    return (
+      <div className={styles.page}>
+        <form className={styles.keyForm} onSubmit={submitKey}>
+          <label htmlFor="admin-key">Admin key</label>
+          <input id="admin-key" name="key" type="password" autoComplete="off" required autoFocus />
+          {rejected && <p role="alert">That key was not accepted.</p>}
+          <button type="submit">Open dashboard</button>
+        </form>
+      </div>
+    );
+  }
 
   return (
     <div className={styles.page}>

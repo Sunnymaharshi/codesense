@@ -66,8 +66,6 @@ export function Compare() {
                 <ComparisonStats
                   left={data.left.stats}
                   right={data.right.stats}
-                  leftName={data.left.developer.github_username}
-                  rightName={data.right.developer.github_username}
                 />
               </div>
 

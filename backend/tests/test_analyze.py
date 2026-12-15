@@ -1,132 +1,63 @@
-"""
-Tests for POST /api/analyze.
-GitHub API calls are mocked with pytest-mock so no real network calls.
-"""
+"""POST /api/analyze, the limits on it, and the admin key."""
 
-from unittest.mock import AsyncMock, patch
-
-import pytest
-
-MOCK_GH_USER = {
-    "login": "testuser",
-    "name": "Test User",
-    "avatar_url": "https://github.com/avatar.png",
-    "bio": "A developer",
-    "html_url": "https://github.com/testuser",
-    "location": "Hyderabad",
-    "company": None,
-    "followers": 42,
-    "following": 10,
-    "public_repos": 2,
-    "created_at": "2019-01-01T00:00:00Z",
-}
-
-MOCK_GH_REPOS = [
-    {
-        "id": 1001,
-        "name": "awesome-api",
-        "full_name": "testuser/awesome-api",
-        "description": "A FastAPI project",
-        "html_url": "https://github.com/testuser/awesome-api",
-        "homepage": None,
-        "fork": False,
-        "archived": False,
-        "language": "Python",
-        "stargazers_count": 12,
-        "forks_count": 2,
-        "open_issues_count": 1,
-        "pushed_at": "2025-01-15T10:00:00Z",
-        "created_at": "2024-01-01T00:00:00Z",
-        "topics": ["fastapi", "python"],
-        "owner": {"login": "testuser"},
-    }
-]
-
-MOCK_SIGNALS = {
-    "has_readme": True,
-    "has_tests": True,
-    "has_ci": True,
-    "has_docker": True,
-    "has_license": False,
-    "has_contributing": False,
-}
+from app.api.routes.analyze import INDEX_LIMIT
+from app.core.config import settings
+from app.models.profile import Developer
 
 
-@pytest.mark.asyncio
-async def test_analyze_creates_developer(client):
-    with (
-        patch("app.api.routes.analyze.GitHubClient.get_user", new_callable=AsyncMock) as mock_user,
-        patch(
-            "app.api.routes.analyze.GitHubClient.get_repos", new_callable=AsyncMock
-        ) as mock_repos,
-        patch(
-            "app.api.routes.analyze.GitHubClient.get_languages", new_callable=AsyncMock
-        ) as mock_langs,
-        patch(
-            "app.api.routes.analyze.GitHubClient.get_repo_signals", new_callable=AsyncMock
-        ) as mock_signals,
-        patch(
-            "app.api.routes.analyze.GitHubClient.get_commit_count", new_callable=AsyncMock
-        ) as mock_commits,
-    ):
-        mock_user.return_value = MOCK_GH_USER
-        mock_repos.return_value = MOCK_GH_REPOS
-        mock_langs.return_value = {"Python": 14000}
-        mock_signals.return_value = MOCK_SIGNALS
-        mock_commits.return_value = 47
+async def analyze(client, username="testuser", **params):
+    return await client.post("/api/analyze", json={"github_username": username}, params=params)
 
-        response = await client.post("/api/analyze", json={"github_username": "testuser"})
+
+async def test_creates_developer_and_queues_indexing(client, queued, sync_db):
+    response = await analyze(client)
 
     assert response.status_code == 200
     data = response.json()
-    assert data["github_username"] == "testuser"
-    assert "developer_id" in data
-    assert "job_id" in data
+    queued.index.assert_called_once_with(str(data["developer_id"]), str(data["job_id"]))
+    with sync_db() as db:
+        developer = db.get(Developer, data["developer_id"])
+        assert developer.github_username == "testuser"
+        assert developer.github_url == "https://github.com/testuser"
+        assert developer.location == "Hyderabad"
+        assert developer.followers == 42
+        assert developer.github_joined_at.year == 2019
 
 
-@pytest.mark.asyncio
-async def test_analyze_returns_404_for_unknown_user(client):
-    import httpx
-
-    with patch("app.api.routes.analyze.GitHubClient.get_user", new_callable=AsyncMock) as mock_user:
-        mock_user.side_effect = httpx.HTTPStatusError(
-            "Not found",
-            request=httpx.Request("GET", "https://api.github.com/users/nobody"),
-            response=httpx.Response(404),
-        )
-        response = await client.post("/api/analyze", json={"github_username": "nobody"})
-
+async def test_unknown_user_is_404(client, queued):
+    response = await analyze(client, "nobody")
     assert response.status_code == 404
+    queued.index.assert_not_called()
 
 
-@pytest.mark.asyncio
-async def test_analyze_idempotent(client):
-    """Calling analyze twice for the same user should upsert, not duplicate."""
-    with (
-        patch("app.api.routes.analyze.GitHubClient.get_user", new_callable=AsyncMock) as mock_user,
-        patch(
-            "app.api.routes.analyze.GitHubClient.get_repos", new_callable=AsyncMock
-        ) as mock_repos,
-        patch(
-            "app.api.routes.analyze.GitHubClient.get_languages", new_callable=AsyncMock
-        ) as mock_langs,
-        patch(
-            "app.api.routes.analyze.GitHubClient.get_repo_signals", new_callable=AsyncMock
-        ) as mock_signals,
-        patch(
-            "app.api.routes.analyze.GitHubClient.get_commit_count", new_callable=AsyncMock
-        ) as mock_commits,
-    ):
-        mock_user.return_value = MOCK_GH_USER
-        mock_repos.return_value = MOCK_GH_REPOS
-        mock_langs.return_value = {"Python": 14000}
-        mock_signals.return_value = MOCK_SIGNALS
-        mock_commits.return_value = 47
+async def test_second_request_does_not_start_a_second_job(client, queued):
+    first = await analyze(client)
+    second = await analyze(client, "TestUser")
+    assert second.json()["developer_id"] == first.json()["developer_id"]
+    assert second.json()["job_id"] is None
+    assert queued.index.call_count == 1
 
-        r1 = await client.post("/api/analyze", json={"github_username": "testuser"})
-        r2 = await client.post("/api/analyze", json={"github_username": "testuser"})
 
-    assert r1.status_code == 200
-    assert r2.status_code == 200
-    # Same developer_id both times
-    assert r1.json()["developer_id"] == r2.json()["developer_id"]
+async def test_force_cannot_bypass_the_rate_limit(client, queued):
+    for _ in range(INDEX_LIMIT):
+        assert (await analyze(client, force=True)).status_code == 200
+    response = await analyze(client, force=True)
+    assert response.status_code == 429
+    assert "Retry-After" in response.headers
+    assert queued.index.call_count == INDEX_LIMIT
+
+
+async def test_answers_that_start_no_work_are_not_counted(client):
+    for _ in range(INDEX_LIMIT + 5):
+        assert (await analyze(client)).status_code == 200
+
+
+async def test_admin_needs_the_right_key(client, monkeypatch):
+    # No key configured: closed, even for an empty header
+    assert (await client.get("/api/admin/stats", headers={"X-Admin-Key": ""})).status_code == 401
+
+    monkeypatch.setattr(settings, "ADMIN_API_KEY", "secret")
+    for path in ("/api/admin/stats", "/api/admin/calls"):
+        assert (await client.get(path)).status_code == 401
+        assert (await client.get(path, headers={"X-Admin-Key": "wrong"})).status_code == 401
+        assert (await client.get(path, headers={"X-Admin-Key": "secret"})).status_code == 200

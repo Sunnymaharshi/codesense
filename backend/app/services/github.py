@@ -1,19 +1,84 @@
 """
 GitHub REST API client.
-All methods are async. Raises httpx.HTTPStatusError on non-2xx responses.
 
-Usage:
-    client = GitHubClient(token=settings.GITHUB_TOKEN)
-    user = await client.get_user("torvalds")
-    repos = await client.get_repos("torvalds")
+The API process only needs get_user (async). Celery workers use the *_sync methods.
+
+A 404 means "not there". Any other error (rate limit, 5xx, timeout) is raised, so a
+failed request is never mistaken for a missing file.
 """
 
-import asyncio
 import base64
 import os
+import re
+import time
 from typing import Any
 
 import httpx
+
+README_NAMES = {"readme", "readme.md", "readme.rst", "readme.txt"}
+LICENSE_NAMES = {"license", "license.md", "license.txt", "licence", "licence.md", "copying"}
+CONTRIBUTING_NAMES = {"contributing.md", "contributing.rst", "contributing"}
+DOCKER_NAMES = {"dockerfile", "docker-compose.yml", "docker-compose.yaml", "compose.yaml"}
+CI_FILES = {".travis.yml", ".circleci/config.yml", ".gitlab-ci.yml", "jenkinsfile"}
+
+TEST_DIRS = {"test", "tests", "__tests__", "spec"}
+TEST_CONFIGS = {"pytest.ini", "jest.config.js", "jest.config.ts", "vitest.config.ts"}
+TEST_FILE = re.compile(r"^test_.+\.py$|_test\.(py|go)$|\.(test|spec)\.[jt]sx?$")
+# Code that was copied in, not written for the repo
+VENDORED_DIRS = {"node_modules", "vendor", ".venv", "venv", "site-packages"}
+
+
+def detect_signals(paths: list[str]) -> dict[str, bool]:
+    """Work out the health signals from every file path in a repo."""
+    signals = {
+        "has_readme": False,
+        "has_tests": False,
+        "has_ci": False,
+        "has_docker": False,
+        "has_license": False,
+        "has_contributing": False,
+    }
+    for path in paths:
+        lower = path.lower()
+        *dirs, name = lower.split("/")
+        if VENDORED_DIRS.intersection(dirs):
+            continue
+
+        # These only count at the top level
+        if not dirs:
+            signals["has_readme"] |= name in README_NAMES
+            signals["has_license"] |= name in LICENSE_NAMES
+        if not dirs or dirs == [".github"]:
+            signals["has_contributing"] |= name in CONTRIBUTING_NAMES
+        signals["has_ci"] |= lower in CI_FILES or (
+            dirs == [".github", "workflows"] and name.endswith((".yml", ".yaml"))
+        )
+
+        # These count at any depth, e.g. backend/tests or services/api/Dockerfile
+        signals["has_docker"] |= name in DOCKER_NAMES
+        signals["has_tests"] |= bool(
+            TEST_DIRS.intersection(dirs) or name in TEST_CONFIGS or TEST_FILE.search(name)
+        )
+    return signals
+
+
+# Celery hands a task out again if it waits longer than Redis's one-hour visibility timeout
+MAX_WAIT = 3000
+
+
+def rate_limit_wait(exc: Exception) -> int | None:
+    """Seconds to wait if GitHub rate-limited us, or None for any other error."""
+    if not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code not in (403, 429):
+        return None
+    headers = exc.response.headers
+    if headers.get("retry-after", "").isdigit():
+        return min(MAX_WAIT, int(headers["retry-after"]))
+    if headers.get("x-ratelimit-remaining") == "0":
+        reset = headers.get("x-ratelimit-reset", "")
+        if not reset.isdigit():
+            return 60
+        return min(MAX_WAIT, max(1, int(reset) - int(time.time())))
+    return 60 if exc.response.status_code == 429 else None
 
 
 class GitHubClient:
@@ -68,115 +133,6 @@ class GitHubClient:
                 return None
             raise
 
-    async def get_repos(self, username: str) -> list[dict]:
-        """
-        Fetch all public repos for a user (handles pagination).
-        Excludes forks by default — set include_forks=True to include them.
-        Returns list sorted by pushed_at descending.
-        """
-        repos: list[dict] = []
-        page = 1
-
-        while True:
-            page_data = await self._get(
-                f"/users/{username}/repos",
-                params={
-                    "type": "public",
-                    "sort": "pushed",
-                    "direction": "desc",
-                    "per_page": self.PER_PAGE,
-                    "page": page,
-                },
-            )
-            if not page_data:
-                break
-            repos.extend(page_data)
-            if len(page_data) < self.PER_PAGE:
-                break
-            page += 1
-
-        return repos
-
-    async def get_languages(self, owner: str, repo: str) -> dict[str, int]:
-        """
-        Fetch language breakdown for a repo.
-        Returns: { "Python": 14200, "TypeScript": 3400, ... }
-        (values are bytes of code)
-        """
-        try:
-            return await self._get(f"/repos/{owner}/{repo}/languages")
-        except httpx.HTTPStatusError:
-            return {}
-
-    async def get_commit_count(self, owner: str, repo: str) -> int:
-        """
-        Estimate total commit count via the contributors stats endpoint.
-        Falls back to 0 if the repo is empty or stats aren't ready yet.
-        """
-        try:
-            # contributors/stats returns per-contributor weekly stats
-            # sum of all .total gives total commits
-            data = await self._get(f"/repos/{owner}/{repo}/contributors")
-            if isinstance(data, list):
-                return sum(c.get("contributions", 0) for c in data)
-            return 0
-        except httpx.HTTPStatusError:
-            return 0
-
-    async def check_file_exists(self, owner: str, repo: str, path: str) -> bool:
-        """
-        Check whether a file exists in the repo root.
-        Used by health_score to detect README, Dockerfile, etc.
-        """
-        try:
-            await self._get(f"/repos/{owner}/{repo}/contents/{path}")
-            return True
-        except httpx.HTTPStatusError:
-            return False
-
-    async def get_repo_signals(self, owner: str, repo: str) -> dict[str, bool]:
-        """
-        Detect health signals for a single repo in parallel.
-        Returns: { has_readme, has_tests, has_ci, has_docker, has_license, has_contributing }
-
-        Checks run concurrently — single repo takes ~1s not 6s.
-        """
-        checks = await asyncio.gather(
-            # README — GitHub surfaces this directly on the repo object
-            # but we check explicitly for accuracy
-            self.check_file_exists(owner, repo, "README.md"),
-            self.check_file_exists(owner, repo, "readme.md"),
-            # Tests — common patterns
-            self.check_file_exists(owner, repo, "tests"),
-            self.check_file_exists(owner, repo, "test"),
-            self.check_file_exists(owner, repo, "__tests__"),
-            # CI
-            self.check_file_exists(owner, repo, ".github/workflows"),
-            self.check_file_exists(owner, repo, ".travis.yml"),
-            self.check_file_exists(owner, repo, ".circleci"),
-            # Docker
-            self.check_file_exists(owner, repo, "Dockerfile"),
-            self.check_file_exists(owner, repo, "docker-compose.yml"),
-            # License
-            self.check_file_exists(owner, repo, "LICENSE"),
-            self.check_file_exists(owner, repo, "LICENSE.md"),
-            # Contributing guide
-            self.check_file_exists(owner, repo, "CONTRIBUTING.md"),
-            return_exceptions=True,
-        )
-
-        def ok(result: Any) -> bool:
-            return result is True
-
-        return {
-            "has_readme": ok(checks[0]) or ok(checks[1]),
-            "has_tests": ok(checks[2]) or ok(checks[3]) or ok(checks[4]),
-            "has_ci": ok(checks[5]) or ok(checks[6]) or ok(checks[7]),
-            "has_docker": ok(checks[8]) or ok(checks[9]),
-            "has_license": ok(checks[10]) or ok(checks[11]),
-            "has_contributing": ok(checks[12]),
-        }
-
     def get_repos_sync(self, username: str) -> list[dict[str, Any]]:
         """Fetch all public repos synchronously (for Celery workers)."""
         repos = []
@@ -204,84 +160,34 @@ class GitHubClient:
             raise
 
     def get_commit_count_sync(self, username: str, repo_name: str) -> int:
-        """Approximate commit count via the contributors endpoint synchronously."""
-        try:
-            data = self._get_sync(
-                f"/repos/{username}/{repo_name}/contributors",
-                params={"per_page": 1, "anon": "true"},
-                timeout=15,
-            )
-            if isinstance(data, list) and data:
-                return data[0].get("contributions", 0)
+        """
+        Commits on the default branch.
+
+        Asks for one commit per page, so the last page number is the commit count.
+        """
+        with httpx.Client(base_url=self.BASE_URL, headers=self._headers, timeout=15) as client:
+            resp = client.get(f"/repos/{username}/{repo_name}/commits", params={"per_page": 1})
+        if resp.status_code in (404, 409):  # 409 = empty repo
             return 0
+        resp.raise_for_status()
+        match = re.search(r'[?&]page=(\d+)[^>]*>;\s*rel="last"', resp.headers.get("link", ""))
+        return int(match.group(1)) if match else len(resp.json())
+
+    def get_tree_sync(self, username: str, repo_name: str) -> list[dict[str, Any]]:
+        """Every file in the repo, in one request. Empty repos return []."""
+        try:
+            return self._get_sync(
+                f"/repos/{username}/{repo_name}/git/trees/HEAD", params={"recursive": "1"}
+            ).get("tree", [])
         except httpx.HTTPStatusError as e:
             if e.response.status_code in (404, 409):
-                return 0
-            if e.response.status_code == 403:
-                # GitHub blocks the contributors endpoint for repos with 10k+ commits.
-                # Fall back to reading the last page number from the commits Link header.
-                return self._commit_count_via_pagination(username, repo_name)
+                return []
             raise
 
-    def _commit_count_via_pagination(self, username: str, repo_name: str) -> int:
-        """Get commit count by parsing the last page from the commits endpoint Link header."""
-        import re
-        try:
-            with httpx.Client(
-                base_url=self.BASE_URL, headers=self._headers, timeout=15
-            ) as client:
-                resp = client.get(
-                    f"/repos/{username}/{repo_name}/commits",
-                    params={"per_page": 1},
-                )
-                resp.raise_for_status()
-                link = resp.headers.get("link", "")
-                match = re.search(r'[?&]page=(\d+)>;\s*rel="last"', link)
-                if match:
-                    return int(match.group(1))
-                data = resp.json()
-                return len(data) if isinstance(data, list) else 0
-        except Exception:
-            return 0
-
     def get_repo_signals_sync(self, username: str, repo_name: str) -> dict[str, bool]:
-        """Check for presence of key files synchronously."""
-        checks = {
-            "has_readme": ["README.md", "README.rst", "README"],
-            "has_license": ["LICENSE", "LICENSE.md", "LICENSE.txt"],
-            "has_docker": ["Dockerfile", "docker-compose.yml"],
-            "has_ci": [
-                ".github/workflows",
-                ".circleci/config.yml",
-                ".travis.yml",
-                "Jenkinsfile",
-            ],
-            "has_tests": [
-                "tests/",
-                "test/",
-                "spec/",
-                "__tests__/",
-                "pytest.ini",
-                "jest.config.js",
-                "jest.config.ts",
-            ],
-            "has_contributing": ["CONTRIBUTING.md"],
-        }
-
-        results: dict[str, bool] = {k: False for k in checks}
-
-        for signal, paths in checks.items():
-            for path in paths:
-                try:
-                    self._get_sync(f"/repos/{username}/{repo_name}/contents/{path}", timeout=15)
-                    results[signal] = True
-                    break
-                except httpx.HTTPStatusError as e:
-                    if e.response.status_code != 404:
-                        break
-                    continue
-
-        return results
+        """Detect README, tests, CI, Docker, license and contributing guide."""
+        tree = self.get_tree_sync(username, repo_name)
+        return detect_signals([item["path"] for item in tree if item.get("type") == "blob"])
 
     def get_repo_files_sync(
         self,
@@ -317,14 +223,7 @@ class GitHubClient:
             ".toml": "TOML",
         }
 
-        try:
-            tree = self._get_sync(
-                f"/repos/{owner}/{repo}/git/trees/HEAD",
-                params={"recursive": "1"},
-                timeout=30,
-            ).get("tree", [])
-        except httpx.HTTPStatusError:
-            return []
+        tree = self.get_tree_sync(owner, repo)
 
         results: list[tuple[str, str, str]] = []
         candidates: list[tuple[str, str]] = []
@@ -352,8 +251,10 @@ class GitHubClient:
                     f"/repos/{owner}/{repo}/contents/{path}",
                     timeout=30,
                 )
-            except httpx.HTTPStatusError:
-                continue
+            except httpx.HTTPStatusError as e:
+                if e.response.status_code == 404:
+                    continue
+                raise
 
             if item.get("encoding") != "base64":
                 continue
@@ -362,7 +263,7 @@ class GitHubClient:
                 content = base64.b64decode(item["content"]).decode(
                     "utf-8",
                     errors="replace",
-                )
+                ).replace("\x00", "")  # Postgres text cannot hold NUL bytes
             except Exception:
                 continue
 

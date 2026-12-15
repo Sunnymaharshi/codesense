@@ -5,8 +5,8 @@ The LLM is prompted to return ONLY valid JSON matching AIMessage.
 The frontend registry maps `type` → React component.
 """
 from typing import Any, Literal
-from pydantic import BaseModel
 
+from pydantic import BaseModel
 
 ComponentType = Literal[
     "commit_heatmap",

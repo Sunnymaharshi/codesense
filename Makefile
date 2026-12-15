@@ -12,7 +12,7 @@ COMPOSE      = docker compose -f docker-compose.yml -f docker-compose.dev.yml
 COMPOSE_EXEC = $(COMPOSE) exec
 
 .PHONY: setup dev down migrate frontend restart-worker purge \
-        logs shell-api shell-db seed build install lock lint format test fresh prod
+        logs shell-api shell-db build install lock lint format test fresh prod
 
 # ── First-time setup ──────────────────────────────────────────────────────────
 
@@ -80,11 +80,6 @@ shell-api:
 
 shell-db:
 	$(COMPOSE) exec postgres psql -U codesense -d codesense
-
-# ── Data ─────────────────────────────────────────────────────────────────────
-
-seed:
-	$(COMPOSE_EXEC) api uv run python -m app.scripts.seed
 
 # ── Build ────────────────────────────────────────────────────────────────────
 

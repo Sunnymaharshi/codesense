@@ -45,7 +45,7 @@ def compute_health_score(
     Returns (score, grade).
 
     Args:
-        signals:        output of GitHubClient.get_repo_signals()
+        signals:        output of GitHubClient.get_repo_signals_sync()
         last_commit_at: timezone-aware datetime or ISO string of last push, or None
     """
     score = 0
